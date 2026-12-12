@@ -30,18 +30,25 @@ At the prompt of a Claude Code terminal session:
 /plugin install reentry-brief --marketplace so0k/reentry-brief
 ```
 
-Answer `y` to add the marketplace, choose a scope, and set the options (the defaults are fine). From a shell: `claude plugin install reentry-brief --marketplace so0k/reentry-brief`.
+Answer `y` to add the marketplace and choose a scope. Claude Code then opens the plugin's options screen: press Esc to leave it and keep the defaults. You can change them later (see [/config options](#config-options)). If `/reentry` is not recognised in a session that was already open, run `/reload-plugins` there.
+
+From a shell: `claude plugin install reentry-brief --marketplace so0k/reentry-brief`.
 
 Then set up the voice (next two sections) and run `/reentry setup` to verify.
 
 ## Set it up with Claude Code
 
-Paste this into a Claude Code session. It makes Claude explain what will be installed and wait for your yes before it touches anything.
+Paste this into a Claude Code session. It makes Claude check what you already have (read-only), explain what will be installed, and wait for your yes before it changes anything.
 
 ```text
 I want to set up the "reentry-brief" Claude Code plugin (https://github.com/so0k/reentry-brief), a spoken re-entry briefing for Claude Code sessions. Please do this in two phases.
 
-PHASE 1: do NOT run anything yet. Tell me exactly what will be installed, then ask me for an explicit yes or no:
+PHASE 1: do NOT install, download or change anything yet. First run read-only checks for what is already on this Mac:
+- macOS (uname -s), and a Python 3.10 to 3.13 (python3.12, python3.11, python3.13, python3.10 or python3, on PATH or in /opt/homebrew/bin or /usr/local/bin).
+- ffmpeg (on PATH, /opt/homebrew/bin or /usr/local/bin).
+- An existing setup in ~/.cache/reentry-brief (venv, models), and the Kokoro model files in ~/.cache/kokoro-onnx from another tool: kokoro-v1.0.onnx must be 325,532,387 bytes and voices-v1.0.bin 28,214,398 bytes.
+- The plugin itself (claude plugin list).
+Then tell me what you found, what will be installed, and what can be skipped because it is already here. If no suitable Python was found, say so and stop. The full list, before skipping anything:
 - A Python virtual environment at ~/.cache/reentry-brief/venv containing kokoro-onnx 0.6.1 and its dependencies (onnxruntime, numpy, phonemizer, espeakng-loader), about 170 MB, installed from PyPI. It needs Python 3.10 to 3.13 already on this Mac (I will not install Python for you).
 - The Kokoro text-to-speech model and voices, about 353 MB (325,532,387 + 28,214,398 bytes), downloaded from https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx and .../voices-v1.0.bin into ~/.cache/reentry-brief/models/, and verified against pinned SHA-256 hashes.
 - Optional, only if I agree separately: ffmpeg via Homebrew (brew install ffmpeg, about 135 MB with dependencies) for speed presets above 1x.
@@ -53,10 +60,10 @@ Then ask: "Proceed? (yes/no)" and stop until I answer.
 
 PHASE 2: only after I answer yes:
 1. Get setup.sh from the repository: clone https://github.com/so0k/reentry-brief into a temporary folder (or read setup.sh from the repo), and SHOW me its contents before running it.
-2. Run `sh setup.sh --dry-run` and show me the plan, then run `sh setup.sh` (it is idempotent and resumes interrupted downloads). Report any failure plainly; do not work around a failed SHA-256 check.
-3. Install the plugin. /plugin is interactive, so either run `claude plugin install reentry-brief --marketplace so0k/reentry-brief` from a shell if that works here, or tell me to type `/plugin install reentry-brief --marketplace so0k/reentry-brief` myself.
+2. If both model files are in ~/.cache/kokoro-onnx with the right sizes and not yet in ~/.cache/reentry-brief/models, copy them there so the download is skipped (setup.sh still verifies their SHA-256). Run `sh setup.sh --dry-run` and show me the plan, then run `sh setup.sh` (it is idempotent and resumes interrupted downloads). Report any failure plainly; do not work around a failed SHA-256 check.
+3. Install the plugin, unless it is already installed. /plugin is interactive, so either run `claude plugin install reentry-brief --marketplace so0k/reentry-brief` from a shell if that works here, or tell me to type `/plugin install reentry-brief --marketplace so0k/reentry-brief` myself. If I type it, tell me that an options screen opens afterwards and that pressing Esc keeps the defaults.
 4. If ffmpeg is not installed, offer `brew install ffmpeg` as a separate question and run it only if I say yes. Never install Homebrew packages without asking.
-5. Finish by telling me to run `/reentry setup` to verify the setup and `/reentry` to try the briefing, and tell me how to remove everything later (`sh setup.sh --uninstall` and `/plugin uninstall reentry-brief`).
+5. Finish by telling me to run `/reload-plugins` if `/reentry` is not recognised, then `/reentry setup` to verify the setup and `/reentry` to try the briefing, and tell me how to remove everything later (`sh setup.sh --uninstall` and `/plugin uninstall reentry-brief`).
 ```
 
 ## Manual setup
