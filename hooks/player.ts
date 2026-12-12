@@ -398,13 +398,10 @@ export const PART_MAX = 600
 const isDelimiterRow = (line: string): boolean =>
   line.includes('|') && /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(line)
 
-/** The lines with fenced code and tables replaced by a notice of their own (blank lines around it). */
-function replaceBlocks(md: string): string {
+/** Markdown with each fenced block and table (given as its lines) replaced by what the callbacks return. */
+function mapBlocks(md: string, onFence: (lines: string[]) => string[], onTable: (lines: string[]) => string[]): string {
   const lines = md.replace(/\r\n?/g, '\n').split('\n')
   const out: string[] = []
-  const notice = (text: string): void => {
-    out.push('', text, '')
-  }
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i] as string
     // A fence may be indented (inside a list) and carry an info string; an unclosed one runs to the end.
@@ -417,20 +414,69 @@ function replaceBlocks(md: string): string {
         if (t.length >= mark.length && t.split('').every(c => c === mark[0])) break
         end++
       }
-      notice(CODE_NOTICE)
+      out.push(...onFence(lines.slice(i, end + 1)))
       i = end // the closing fence line too (end === lines.length when unclosed)
       continue
     }
     if (line.includes('|') && i + 1 < lines.length && isDelimiterRow(lines[i + 1] as string)) {
       let end = i + 2
       while (end < lines.length && (lines[end] as string).includes('|') && (lines[end] as string).trim() !== '') end++
-      notice(TABLE_NOTICE)
+      out.push(...onTable(lines.slice(i, end)))
       i = end - 1
       continue
     }
     out.push(line)
   }
   return out.join('\n')
+}
+
+/** The lines with fenced code and tables replaced by a notice of their own (blank lines around it). */
+const replaceBlocks = (md: string): string =>
+  mapBlocks(md, () => ['', CODE_NOTICE, ''], () => ['', TABLE_NOTICE, ''])
+
+// ---- tables wider than the pane -------------------------------------------------------
+//
+// The Markdown element lays a table out for the whole terminal, not for the pane it
+// stands in, and takes no width: a table that fits the terminal but not the pane wraps
+// into rubble. So a table too wide for the pane is rewritten as a list before it is
+// drawn, in the form the transcript itself uses when the terminal is narrow.
+
+/** Longest rule drawn between two rows of a table shown as a list. */
+const LIST_RULE_MAX = 40
+
+/** A table line's cells: split at unescaped pipes, the outer pipes dropped, `\|` unescaped. */
+export function tableCells(line: string): string[] {
+  const inner = line.trim().replace(/^\|/, '').replace(/(?<!\\)\|$/, '')
+  return inner.split(/(?<!\\)\|/).map(c => c.trim().replace(/\\\|/g, '|'))
+}
+
+/** Text that would open a list, quote or heading at the start of a line, escaped. */
+const escapeLineStart = (t: string): string =>
+  t.replace(/^([-+#>]|\*(?=\s))/, '\\$1').replace(/^(\d+)([.)]\s)/, '$1\\$2')
+
+/** Every table that needs more than `columns` becomes a list: `**Header:** cell` lines, a rule between rows. */
+export function narrowTables(md: string, columns: number): string {
+  return mapBlocks(md, lines => lines, lines => {
+    const header = tableCells(lines[0] as string)
+    const rows = lines.slice(2).map(tableCells)
+    const width = header.reduce(
+      (w, h, c) => w + 3 + Math.max(...[h, ...rows.map(r => r[c] ?? '')].map(t => cellWidth(plainText(t)))),
+      1,
+    )
+    if (width <= columns || rows.length === 0) return lines
+    const out: string[] = []
+    rows.forEach((row, n) => {
+      if (n > 0) out.push('\u2500'.repeat(Math.max(1, Math.min(columns - 1, LIST_RULE_MAX))))
+      header.forEach((h, c) => {
+        const cell = row[c] ?? ''
+        const label = h.replace(/\*\*|__/g, '')
+        if (label !== '') out.push(`**${label}:** ${cell}`.trim())
+        else if (cell !== '') out.push(escapeLineStart(cell))
+      })
+    })
+    // Two trailing spaces: a hard line break, so the lines stay one compact paragraph.
+    return ['', ...out.map((l, n) => (n < out.length - 1 ? `${l}  ` : l)), '']
+  })
 }
 
 /** Text -> pieces of at most PART_MAX characters: sentence ends first, else whitespace, else a hard cut. */
@@ -594,6 +640,18 @@ export function parseHistory(raw: unknown): Briefing[] {
 export function clipsToPrune(names: readonly string[], ids: readonly string[]): string[] {
   return names.filter(n => ids.some(id => id !== '' && n.startsWith(`${id}-`) && n.endsWith('.wav')))
 }
+
+/** Clips older than this are deleted when a session starts, whichever session made them. */
+export const CLIP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
+
+/** The clip files (and leftover `.part` files) last written more than CLIP_MAX_AGE_MS before `now`. */
+export const oldClips = (
+  entries: readonly { name: string; kind: string; mtimeMs: number }[],
+  now: number,
+): string[] =>
+  entries
+    .filter(e => e.kind === 'file' && /\.(wav|part)$/.test(e.name) && now - e.mtimeMs > CLIP_MAX_AGE_MS)
+    .map(e => e.name)
 
 /** `[` older / `]` newer: the viewed index after a step, held inside 0..count-1. */
 export const stepView = (viewed: number, count: number, dir: 'older' | 'newer'): number =>

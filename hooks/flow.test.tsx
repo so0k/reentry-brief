@@ -67,13 +67,15 @@ type Rig = {
   mem: Record<string, unknown>
   /** File names the clips dir lists. */
   listing: string[]
+  /** Clip files that exist on disk: clear it to delete them. */
+  written: Set<string>
 }
 
-type Opts = { run?: (argv: string[]) => { exitCode?: number; stdout?: string; stderr?: string }; stat?: (path: string) => number | null; bare?: boolean; platform?: string; server?: boolean; ffmpegFails?: boolean; transcript?: string; summary?: string; holdPlay?: boolean; seed?: Record<string, unknown>; control?: () => string | null }
+type Opts = { /** Clips on disk at start: name -> mtimeMs. */ clips?: Record<string, number>; run?: (argv: string[]) => { exitCode?: number; stdout?: string; stderr?: string }; stat?: (path: string) => number | null; bare?: boolean; platform?: string; server?: boolean; ffmpegFails?: boolean; transcript?: string; summary?: string; holdPlay?: boolean; seed?: Record<string, unknown>; control?: () => string | null }
 
 // Stubs everything beneath the plugin; returns what the stubs saw.
 function rig(on: Parameters<NonNullable<Parameters<typeof test>[2]>>[1], o: Opts = {}): Rig {
-  const r: Rig = { prompts: [], stdins: [], played: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: [] }
+  const r: Rig = { prompts: [], stdins: [], played: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: Object.keys(o.clips ?? {}), written: new Set() }
   const cur = (): string => o.transcript ?? TRANSCRIPT
   on('command.register', () => ({ value: { command: 'reentry' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
@@ -84,7 +86,7 @@ function rig(on: Parameters<NonNullable<Parameters<typeof test>[2]>>[1], o: Opts
   on('session.info', () => ({
     value: { transcriptPath: '/t/session.jsonl', state: { status: 'idle' }, platform: (o.platform ?? 'macos') as never },
   }))
-  const written = new Set<string>()
+  const written = r.written
   on('fs.stat', (_, e) => {
     if (e.path.endsWith('.jsonl')) return { value: { size: cur().length } as never }
     const sized = o.stat?.(e.path)
@@ -105,7 +107,7 @@ function rig(on: Parameters<NonNullable<Parameters<typeof test>[2]>>[1], o: Opts
     return { value: undefined }
   })
   on('fs.list', () => ({
-    value: r.listing.map(name => ({ name, kind: 'file', size: 1, mtimeMs: 0, isLink: false })) as never,
+    value: r.listing.map(name => ({ name, kind: 'file', size: 1, mtimeMs: o.clips?.[name] ?? 0, isLink: false })) as never,
   }))
   on('fs.exists', (_, e) => ({ value: e.path.includes('/control/') && o.control?.() != null }))
   let taken = ''
@@ -1188,5 +1190,44 @@ test('a new briefing computed during a reading ends its audio too', async ($, on
   await quiet()
   expect(r.played.length).toBe(1) // part 2 never started
   await strip.unmount()
+  await ui.unmount()
+})
+
+// ---- clip age, tables in the pane ---------------------------------------------------------
+
+test('session start deletes clips older than 7 days, of any session, and keeps the rest', async ($, on) => {
+  const now = new Date(2026, 5, 20).getTime()
+  const day = 24 * 60 * 60 * 1000
+  mock.clock(on, { now })
+  const r = rig(on, { clips: { 'other-0-base-x.wav': now - 8 * day, 'other-1-base-x.wav': now - 6 * day, 'notes.txt': now - 30 * day } })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await until(() => r.removed.length > 0)
+  await new Promise<void>(res => setTimeout(res, 50))
+  expect(r.removed.filter(p => p.includes('/clips/'))).toEqual(['/data/clips/other-0-base-x.wav'])
+})
+
+test('a clip deleted while the session runs is rendered again, not replaced by the system voice', async ($, on) => {
+  const { r, ui, at } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await waitFor(async () => r.played.length === 1)
+  await waitFor(async () => synthTexts(r).length === 2) // part 2 is prefetched
+  r.written.clear()
+  await ui.press({ key: 'replay' })
+  await waitFor(async () => r.played.length === 2)
+  expect(synthTexts(r).filter(t => t === MESSAGE_PARTS[0]).length).toBe(2)
+  expect(r.speaks.length).toBe(0)
+  await ui.unmount()
+})
+
+test('a table wider than the pane is drawn as a list, one that fits stays a table', async ($, on) => {
+  const wide = `| | Text |\n| --- | --- |\n| **Kept** | ${'long cell '.repeat(10)}end |`
+  const small = '| a | b |\n| --- | --- |\n| 1 | 2 |'
+  const { ui } = await reading($, on, { transcript: [userRow('u1', 'hi'), claudeRow('a9', `${wide}\n\n${small}`)].join('\n') })
+  const md = await ui.find({ type: 'Markdown', text: /long cell/ })
+  const text = String(md?.props.text ?? md?.text)
+  expect(text).toContain('**Kept**  \n**Text:** long cell')
+  expect(text).not.toContain('| **Kept** |')
+  expect(text).toContain(small)
   await ui.unmount()
 })

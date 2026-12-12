@@ -19,6 +19,7 @@ import {
   nextIndex,
   nextPresetDown,
   nextPresetUp,
+  oldClips,
   parseControl,
   parseHistory,
   parseServerLine,
@@ -357,6 +358,19 @@ async function pruneClips($: Engine, dropped: Briefing[]): Promise<void> {
   }
 }
 
+/**
+ * Deletes clips (and parts of unfinished ones) written over CLIP_MAX_AGE_MS ago, of every
+ * session: the history cap only prunes a session that goes on, so one never opened again
+ * would keep its audio for good. The briefing text stays; replaying one renders it again.
+ */
+async function pruneOldClips($: Engine): Promise<void> {
+  const dir = `${await clipDir($)}/clips`
+  const entries = await $.fs.list(dir)
+  for (const name of oldClips(entries, await $.clock.now())) {
+    await $.fs.remove(`${dir}/${name}`).catch(() => undefined)
+  }
+}
+
 /** Points the view at history[viewed] (mirrors it into briefingA; the item index restarts). */
 async function showViewed($: Engine, list: Briefing[], viewed: number, isHelp = false): Promise<void> {
   const at = Math.max(0, Math.min(viewed, list.length - 1))
@@ -675,9 +689,10 @@ function ensureClip($: Engine, b: Briefing, i: number, rate: number, gen: number
     return stretchClip($, b, i, base, rate)
   })().catch((): Clip => null)
   inflight.set(key, p)
-  void p.then(path => {
-    // a failed or superseded result is not remembered: the next ask starts it again
-    if ((path === null || path === SUPERSEDED) && inflight.get(key) === p) inflight.delete(key)
+  void p.then(() => {
+    // Only work under way is shared. The file on disk is the cache: the next ask looks
+    // there, so a clip deleted since (by age) or one that failed is rendered again.
+    if (inflight.get(key) === p) inflight.delete(key)
   })
   return p
 }
@@ -688,8 +703,8 @@ function ensureBase($: Engine, b: Briefing, i: number, isWanted: () => boolean):
   if (have !== undefined) return have
   const p = synthesizeBase($, b, i, isWanted).catch((): Clip => null)
   inflight.set(key, p)
-  void p.then(path => {
-    if ((path === null || path === SUPERSEDED) && inflight.get(key) === p) inflight.delete(key)
+  void p.then(() => {
+    if (inflight.get(key) === p) inflight.delete(key)
   })
   return p
 }
@@ -1246,6 +1261,7 @@ export async function start($: Engine): Promise<void> {
   if (isDriving) return
   isDriving = true
   void driver($)
+  void pruneOldClips($).catch(() => undefined) // no clips dir yet: nothing to delete
   isWaiting = info.state?.status === 'waiting'
   const { value } = await $.state.get({ plugin: 'engine', key: 'focus' } as const)
   const isFocusKnown = value !== undefined && value !== 'unknown'

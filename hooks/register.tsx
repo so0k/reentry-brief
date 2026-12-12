@@ -22,7 +22,7 @@ import {
 import type { Options } from './controller'
 import { noteSeen, resetSeen } from './origin'
 import { setupReport } from './setup'
-import { CONTROLS, CONTROL_GAP, HELP_LINES, ageText, formatRate, headerText, originLabel, plainText, stripPlan } from './player'
+import { CONTROLS, CONTROL_GAP, HELP_LINES, ageText, formatRate, headerText, narrowTables, originLabel, plainText, stripPlan } from './player'
 import type { Status, View } from '../types'
 
 // `claude plugin validate` reads atoms only where they are declared in the file
@@ -264,7 +264,7 @@ export const register: Register = (on, options) => {
         <Box flexDirection="column">
           <Text dimColor>{originLabel(item.firstRow, item.checkInsWaiting)}</Text>
           {fullOrigin !== '' ? (
-            <Markdown key="origin-text" text={fullOrigin} dimColor />
+            <Markdown key="origin-text" text={narrowTables(fullOrigin, e.props.bodyColumns)} dimColor />
           ) : (
             <Text dimColor wrap="wrap">{plainText(item.excerpt)}</Text>
           )}

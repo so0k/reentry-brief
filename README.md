@@ -18,7 +18,7 @@ A Claude Code mod that speaks a **re-entry briefing** when you come back to a se
 | Kokoro model `kokoro-v1.0.onnx` | 325,532,387 bytes | `~/.cache/reentry-brief/models/` |
 | Kokoro voices `voices-v1.0.bin` | 28,214,398 bytes | `~/.cache/reentry-brief/models/` |
 | ffmpeg (optional, via Homebrew, with its dependencies) | about 135 MB | Homebrew's prefix |
-| Rendered clips | small, pruned to the last 10 briefings | the plugin's data folder |
+| Rendered clips | about 10 MB per briefing; deleted after 7 days, or when a session passes 10 briefings | the plugin's data folder |
 
 The models (353 MB together) are downloaded once from `https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/`, the Python packages from PyPI. After that, speech is rendered entirely on your machine.
 
@@ -93,7 +93,7 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 - When you return (terminal focus regained, or rex focus polled as a fallback) after Claude did work, a band and toast offer the briefing; set `autoPlay` to play at once.
 - If the voice is not set up, the first `/reentry` toasts "Voice not set up: run /reentry setup" once and speaks with the macOS system voice meanwhile.
 - Questions are read in this order: questions on an open dialog first, then the oldest carried-over ones, then newer ones, then "what happened meanwhile".
-- Carry-over: a question stays open until a LATER prompt of yours addressed it, or Claude reported it settled. If you answered a different question and moved on, it is read again with its age ("first raised three check-ins ago, still unanswered"). For each question the pane shows the full original message where it was first stated, as markdown. It is read on demand from the session transcript by the row's uuid (cached in memory, never stored); if that row cannot be found the stored excerpt is shown instead.
+- Carry-over: a question stays open until a LATER prompt of yours addressed it, or Claude reported it settled. If you answered a different question and moved on, it is read again with its age ("first raised three check-ins ago, still unanswered"). For each question the pane shows the full original message where it was first stated, as markdown. It is read on demand from the session transcript by the row's uuid (cached in memory, never stored); if that row cannot be found the stored excerpt is shown instead. A table too wide for the pane is shown as a list, one `Header: value` line per cell.
 
 ## Pane, keys and history
 
@@ -124,6 +124,7 @@ The Button API has no tooltip prop, so the help panel is where each icon is name
 - Persisted in `$.store` under `history:<session id>` (so `claude --resume` finds it): a JSON array of at most 10 briefings, no audio, `excerpt` capped at 600 characters each; a few KB per briefing (the whole store is capped at 4 MiB across sessions, so if a write is refused the oldest half is dropped and the write retried). Hot reloads keep it in the `history` atom.
 - `[`/`]` switch the viewed briefing (playback stops; the item index restarts at 1). Playing an older briefing reuses its clips on disk (names carry the briefing id) and synthesizes only the missing ones.
 - A briefing that falls out of the 10 has its clip files (base and `x<rate>` variants) deleted from the clips dir.
+- Clips older than 7 days are deleted when a session starts, whichever session made them. The briefing text is kept, and replaying such a briefing renders its audio again (locally, no model call).
 - A new auto or `/reentry` briefing switches the view to the newest.
 
 ## Dialog behaviour (AskUserQuestion)

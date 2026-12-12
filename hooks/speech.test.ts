@@ -1,5 +1,5 @@
 import { expect, test } from 'claude-code/testing'
-import { CODE_NOTICE, PART_MAX, TABLE_NOTICE, readingBriefing, speechParts } from './player'
+import { CLIP_MAX_AGE_MS, CODE_NOTICE, PART_MAX, TABLE_NOTICE, narrowTables, oldClips, readingBriefing, speechParts } from './player'
 import type { Briefing } from '../types'
 
 const words = (parts: readonly string[]): string[] => parts.join(' ').split(/\s+/).filter(w => w !== '')
@@ -84,4 +84,49 @@ test('readingBriefing: one item per part, an id that starts with the briefing id
   expect(r.id).toBe('abc-t1')
   expect(r.items.map(i => i.script)).toEqual(['one', 'two', 'three'])
   expect(b.items.length).toBe(2)
+})
+
+// ---- tables wider than the pane ------------------------------------------------------
+
+const TABLE = [
+  '| | Text | Clips |',
+  '| --- | --- | --- |',
+  '| **Where** | Stored per session | `a\\|b` |',
+  '| - x | Last 10 | |',
+].join('\n')
+
+test('narrowTables: a table that fits is left alone, a wide one becomes a list', () => {
+  const md = `Before\n\n${TABLE}\n\nAfter`
+  expect(narrowTables(md, 80)).toBe(md)
+  const rule = '\u2500'.repeat(29)
+  expect(narrowTables(TABLE, 30).trim().split('\n')).toEqual([
+    '**Where**  ',
+    '**Text:** Stored per session  ',
+    '**Clips:** `a|b`  ',
+    `${rule}  `,
+    '\\- x  ',
+    '**Text:** Last 10  ',
+    '**Clips:**',
+  ])
+  expect(narrowTables(md, 30).startsWith('Before\n')).toBe(true)
+  expect(narrowTables(md, 30).endsWith('\nAfter')).toBe(true)
+})
+
+test('narrowTables: the width limit is exact, and a table inside a code fence is not touched', () => {
+  const t = '| ab | cd |\n| --- | --- |\n| 1 | 2 |' // | ab | cd | = 11 columns
+  expect(narrowTables(t, 11)).toBe(t)
+  expect(narrowTables(t, 10)).not.toBe(t)
+  const fenced = `\`\`\`\n${TABLE}\n\`\`\``
+  expect(narrowTables(fenced, 10)).toBe(fenced)
+})
+
+test('oldClips: only clip files past the age limit', () => {
+  const now = 100 * CLIP_MAX_AGE_MS
+  const f = (name: string, age: number, kind = 'file') => ({ name, kind, mtimeMs: now - age })
+  expect(
+    oldClips(
+      [f('a.wav', CLIP_MAX_AGE_MS + 1), f('b.wav', CLIP_MAX_AGE_MS), f('c.wav.part', CLIP_MAX_AGE_MS * 2), f('notes.txt', CLIP_MAX_AGE_MS * 2), f('d.wav', CLIP_MAX_AGE_MS * 2, 'dir')],
+      now,
+    ),
+  ).toEqual(['a.wav', 'c.wav.part'])
 })
