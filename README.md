@@ -14,7 +14,7 @@ A Claude Code mod that speaks a **re-entry briefing** when you come back to a se
 
 | what | size | where |
 | --- | --- | --- |
-| Python venv with kokoro-onnx, onnxruntime, numpy, phonemizer, espeakng-loader | about 150 MB | `~/.cache/reentry-brief/venv/` |
+| Python venv with kokoro-onnx, onnxruntime, numpy, phonemizer, espeakng-loader | about 170 MB | `~/.cache/reentry-brief/venv/` |
 | Kokoro model `kokoro-v1.0.onnx` | 325,532,387 bytes | `~/.cache/reentry-brief/models/` |
 | Kokoro voices `voices-v1.0.bin` | 28,214,398 bytes | `~/.cache/reentry-brief/models/` |
 | ffmpeg (optional, via Homebrew, with its dependencies) | about 135 MB | Homebrew's prefix |
@@ -42,7 +42,7 @@ Paste this into a Claude Code session. It makes Claude explain what will be inst
 I want to set up the "reentry-brief" Claude Code plugin (https://github.com/so0k/reentry-brief), a spoken re-entry briefing for Claude Code sessions. Please do this in two phases.
 
 PHASE 1: do NOT run anything yet. Tell me exactly what will be installed, then ask me for an explicit yes or no:
-- A Python virtual environment at ~/.cache/reentry-brief/venv containing kokoro-onnx 0.6.1 and its dependencies (onnxruntime, numpy, phonemizer, espeakng-loader), about 150 MB, installed from PyPI. It needs Python 3.10 to 3.13 already on this Mac (I will not install Python for you).
+- A Python virtual environment at ~/.cache/reentry-brief/venv containing kokoro-onnx 0.6.1 and its dependencies (onnxruntime, numpy, phonemizer, espeakng-loader), about 170 MB, installed from PyPI. It needs Python 3.10 to 3.13 already on this Mac (I will not install Python for you).
 - The Kokoro text-to-speech model and voices, about 353 MB (325,532,387 + 28,214,398 bytes), downloaded from https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx and .../voices-v1.0.bin into ~/.cache/reentry-brief/models/, and verified against pinned SHA-256 hashes.
 - Optional, only if I agree separately: ffmpeg via Homebrew (brew install ffmpeg, about 135 MB with dependencies) for speed presets above 1x.
 - The plugin itself, installed with: /plugin install reentry-brief --marketplace so0k/reentry-brief

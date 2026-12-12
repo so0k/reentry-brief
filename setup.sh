@@ -6,7 +6,7 @@
 #   sh setup.sh --uninstall  remove ~/.cache/reentry-brief
 #
 # Installs, under ~/.cache/reentry-brief/ only:
-#   venv/    Python venv with kokoro-onnx (and its dependencies), about 150 MB
+#   venv/    Python venv with kokoro-onnx (and its dependencies), about 170 MB
 #   models/  kokoro-v1.0.onnx (325,532,387 bytes) and voices-v1.0.bin (28,214,398 bytes), SHA-256 verified
 # ffmpeg is optional (speed presets above 1x); this script only reports it and never installs it.
 set -eu
@@ -118,7 +118,7 @@ if [ "$mode" = "dry-run" ]; then
   say "Data folder:   $ROOT"
   say "Python:        $PY"
   if [ "$PY" != "(none found)" ]; then
-    say "                (will create $VENV and pip install kokoro-onnx==$KOKORO_ONNX_VERSION; about 150 MB with onnxruntime, numpy, phonemizer, espeakng-loader)"
+    say "                (will create $VENV and pip install kokoro-onnx==$KOKORO_ONNX_VERSION; about 170 MB with onnxruntime, numpy, phonemizer, espeakng-loader)"
   fi
   if venv_ok; then say "                venv already works: would be skipped"; else say "                venv missing or broken: would be created"; fi
   say "Models:"
@@ -149,7 +149,7 @@ else
   rm -rf "$VENV"
   "$PY" -m venv "$VENV"
   "$VENV/bin/python" -m pip install --quiet --disable-pip-version-check --upgrade pip
-  say "venv: installing kokoro-onnx==$KOKORO_ONNX_VERSION (about 150 MB, this takes a minute or two)"
+  say "venv: installing kokoro-onnx==$KOKORO_ONNX_VERSION (about 170 MB, this takes a minute or two)"
   "$VENV/bin/python" -m pip install --disable-pip-version-check "kokoro-onnx==$KOKORO_ONNX_VERSION"
   venv_ok || die "the venv was created but kokoro_onnx does not import; see the pip output above"
 fi
