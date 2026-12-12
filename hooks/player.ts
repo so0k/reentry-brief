@@ -339,14 +339,14 @@ export const rowWidth = (row: readonly { label: string }[], pad = BUTTON_PAD): n
 // A Button draws `[ label ]` (4 columns of chrome); `plain` draws `k: label` (3, and
 // shows the hotkey). A Button holding a Box among its children is a "card": the
 // terminal draws no brackets and keeps ONE column at its left (where the focus or
-// pointer draws a bar). The pane's controls are cards, so the row is 29 columns of
+// pointer draws a bar). The pane's controls are cards, so the row is 32 columns of
 // glyphs-and-chrome plus the rate and gaps: one line well under 60 columns.
 
 export const CARD_PAD = 1
 export const CONTROL_GAP = 1
 /** The row must fit this many columns (a pane is ~60-80 wide); the rate sits between slower and faster. */
 export const CONTROL_MAX_COLUMNS = 60
-/** Every control of the pane, in order: key, hotkey, glyph (the origin one only for questions). */
+/** Every control of the pane, in order: key, hotkey, glyph (origin and read only for questions). */
 export const CONTROLS: readonly { key: string; hotkey: string; label: string }[] = [
   { key: 'older', hotkey: '[', label: '\u23ee' },
   { key: 'newer', hotkey: ']', label: '\u23ed' },
@@ -357,6 +357,7 @@ export const CONTROLS: readonly { key: string; hotkey: string; label: string }[]
   { key: 'slower', hotkey: '-', label: '\u{1f53d}' },
   { key: 'faster', hotkey: '=', label: '\u{1f53c}' },
   { key: 'origin', hotkey: 'o', label: '\u{1f4cd}' },
+  { key: 'read', hotkey: 't', label: '\u{1f50a}' },
   { key: 'close', hotkey: 'q', label: '\u2716' },
   { key: 'help', hotkey: '?', label: '?' },
 ]
@@ -383,6 +384,124 @@ export function plainText(md: string): string {
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim()
+}
+
+// ---- reading the original message aloud (`t`) ---------------------------------------
+
+export const CODE_NOTICE = 'Code block skipped.'
+export const TABLE_NOTICE = 'Table skipped.'
+/** Parts are merged up to about this many characters ... */
+export const PART_TARGET = 400
+/** ... and anything longer than this is split (sentences first, then whitespace). */
+export const PART_MAX = 600
+
+const isDelimiterRow = (line: string): boolean =>
+  line.includes('|') && /^[ \t]*\|?[ \t]*:?-+:?[ \t]*(\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$/.test(line)
+
+/** The lines with fenced code and tables replaced by a notice of their own (blank lines around it). */
+function replaceBlocks(md: string): string {
+  const lines = md.replace(/\r\n?/g, '\n').split('\n')
+  const out: string[] = []
+  const notice = (text: string): void => {
+    out.push('', text, '')
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i] as string
+    // A fence may be indented (inside a list) and carry an info string; an unclosed one runs to the end.
+    const open = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line)
+    if (open !== null && !(open[1]?.[0] === '`' && (open[2] ?? '').includes('`'))) {
+      const mark = open[1] as string
+      let end = i + 1
+      while (end < lines.length) {
+        const t = (lines[end] as string).trim()
+        if (t.length >= mark.length && t.split('').every(c => c === mark[0])) break
+        end++
+      }
+      notice(CODE_NOTICE)
+      i = end // the closing fence line too (end === lines.length when unclosed)
+      continue
+    }
+    if (line.includes('|') && i + 1 < lines.length && isDelimiterRow(lines[i + 1] as string)) {
+      let end = i + 2
+      while (end < lines.length && (lines[end] as string).includes('|') && (lines[end] as string).trim() !== '') end++
+      notice(TABLE_NOTICE)
+      i = end - 1
+      continue
+    }
+    out.push(line)
+  }
+  return out.join('\n')
+}
+
+/** Text -> pieces of at most PART_MAX characters: sentence ends first, else whitespace, else a hard cut. */
+function splitLong(text: string): string[] {
+  if (text.length <= PART_MAX) return [text]
+  const pieces: string[] = []
+  for (const sentence of text.split(/(?<=[.!?]["')\]]*)\s+/)) {
+    if (sentence.length <= PART_MAX) {
+      pieces.push(sentence)
+      continue
+    }
+    let cur = ''
+    for (const word of sentence.split(/\s+/)) {
+      for (let at = 0; at < word.length || at === 0; at += PART_MAX) {
+        const w = word.slice(at, at + PART_MAX)
+        if (cur !== '' && cur.length + 1 + w.length > PART_TARGET) {
+          pieces.push(cur)
+          cur = ''
+        }
+        cur = cur === '' ? w : `${cur} ${w}`
+      }
+    }
+    if (cur !== '') pieces.push(cur)
+  }
+  return pieces
+}
+
+/**
+ * What to read aloud for a markdown message, as parts of roughly PART_TARGET characters.
+ * Code blocks and tables are not read (one notice says so), links are spoken as their
+ * text (a bare URL as "link"), the rest is the message word for word. No part is empty
+ * and none is only symbols; a long paragraph is split without losing a word.
+ */
+export function speechParts(md: string): string[] {
+  const text = replaceBlocks(md)
+    .replace(/!?\[([^\]]*)\]\(([^()\s]*(?:\([^()\s]*\)[^()\s]*)*)(?:\s+"[^"]*")?\)/g, '$1')
+    .replace(/<https?:\/\/[^>\s]*>/g, 'link')
+    .replace(/(?:https?:\/\/|www\.)[^\s<>]*[^\s<>.,;:!?'")\]]/g, 'link')
+  const paragraphs: string[] = []
+  for (const raw of plainText(text).split(/\n{2,}/)) {
+    const p = raw.replace(/[ \t]+/g, ' ').replace(/ ?\n ?/g, '\n').trim()
+    if (!/[\p{L}\p{N}]/u.test(p)) continue
+    // A notice right after the same notice says nothing new.
+    if ((p === CODE_NOTICE || p === TABLE_NOTICE) && paragraphs[paragraphs.length - 1] === p) continue
+    paragraphs.push(p)
+  }
+  // Merge short neighbours; the pieces of one long paragraph are joined with a space, paragraphs with a blank line.
+  const parts: string[] = []
+  let cur = ''
+  for (const p of paragraphs) {
+    splitLong(p).forEach((piece, n) => {
+      const sep = n === 0 ? '\n\n' : ' '
+      if (cur !== '' && cur.length + sep.length + piece.length <= PART_TARGET) cur += sep + piece
+      else {
+        if (cur !== '') parts.push(cur)
+        cur = piece
+      }
+    })
+  }
+  if (cur !== '') parts.push(cur)
+  return parts
+}
+
+/** The briefing the player runs to read item `index`: one item per part, an id of its own (clips start with `<id>-`). */
+export function readingBriefing(b: Briefing, index: number, parts: readonly string[]): Briefing {
+  const item = b.items[index] as Item
+  return {
+    ...b,
+    id: `${b.id}-t${index}`,
+    items: parts.map((script, n) => ({ ...item, title: `${item.title} (part ${n + 1})`, script, excerpt: '' })),
+  }
 }
 
 /** "First asked (row 40, 3 check-ins ago):" */
@@ -487,11 +606,21 @@ export function formatClock(ms: number): string {
   return `${two(d.getHours())}:${two(d.getMinutes())}`
 }
 
-export type HeaderInput = { viewed: number; count: number; createdAt: number; index: number; items: number; speed: number }
+export type HeaderInput = {
+  viewed: number
+  count: number
+  createdAt: number
+  index: number
+  items: number
+  speed: number
+  /** Set while the original message is being read aloud (`t`). */
+  reading?: { part: number; parts: number } | null
+}
 
-/** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼). */
+/** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼); "· reading 2/7" while reading. */
 export const headerText = (h: HeaderInput): string =>
-  `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 item ${h.index + 1}/${h.items}`
+  `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 item ${h.index + 1}/${h.items}` +
+  (h.reading ? ` \u00b7 reading ${h.reading.part}/${h.reading.parts}` : '')
 
 /** The help panel, one string per line (kept short: the pane is narrow). */
 export const HELP_LINES: readonly string[] = [
@@ -501,6 +630,8 @@ export const HELP_LINES: readonly string[] = [
   '- \u{1f53d} slower (stops at 1\u00d7)',
   '= \u{1f53c} faster (2\u00d7 wraps to 1\u00d7)',
   'o \u{1f4cd} scroll to where it was raised',
+  't \u{1f50a} read that message aloud (t again stops)',
+  'While reading, n/p move by part, r repeats one.',
   'q \u2716 close (Esc closes too)     ? this help',
   'Above a question dialog the strip is click-only.',
   '/reentry or ctrl+x v starts a briefing.',

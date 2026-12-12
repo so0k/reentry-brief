@@ -252,12 +252,14 @@ test('stepView stays inside the history; headerText reads Briefing n/m · HH:MM 
   expect(formatClock(at)).toBe('14:32')
   expect(headerText({ viewed: 1, count: 5, createdAt: at, index: 2, items: 6, speed: 1.5 })).toBe('Briefing 2/5 \u00b7 14:32 \u00b7 item 3/6')
   expect(formatClock(new Date(2026, 3, 2, 9, 5).getTime())).toBe('09:05')
+  expect(headerText({ viewed: 1, count: 5, createdAt: at, index: 2, items: 6, speed: 1.5, reading: { part: 2, parts: 7 } })).toBe('Briefing 2/5 \u00b7 14:32 \u00b7 item 3/6 \u00b7 reading 2/7')
+  expect(headerText({ viewed: 1, count: 5, createdAt: at, index: 2, items: 6, speed: 1.5, reading: null })).toBe('Briefing 2/5 \u00b7 14:32 \u00b7 item 3/6')
 })
 
 test('help lists every key with its icon, the presets, the click-only strip and /reentry', () => {
   const help = HELP_LINES.join('\n')
-  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 'q', '?']) expect(help).toContain(`${k} `)
-  for (const icon of ['\u23ee', '\u23ed', '\u25c0', '\u25b6', '\u23ef', '\u{1f501}', '\u{1f53d}', '\u{1f53c}', '\u{1f4cd}', '\u2716']) expect(help).toContain(icon)
+  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'q', '?']) expect(help).toContain(`${k} `)
+  for (const icon of ['\u23ee', '\u23ed', '\u25c0', '\u25b6', '\u23ef', '\u{1f501}', '\u{1f53d}', '\u{1f53c}', '\u{1f4cd}', '\u{1f50a}', '\u2716']) expect(help).toContain(icon)
   expect(help).toMatch(/stops at 1\u00d7/)
   expect(help).toMatch(/wraps to 1\u00d7/)
   expect(help).toMatch(/click-only/)
@@ -270,9 +272,9 @@ test('pane controls: real chrome (1 column per card) puts the whole row, rate in
   expect(CARD_PAD).toBe(1)
   expect(rowWidth([{ label: '\u{1f53d}' }], CARD_PAD)).toBe(3)
   expect(rowWidth([{ label: '\u{1f53d}' }])).toBe(6) // a `[ label ]` Button is 4 columns of chrome
-  expect(CONTROLS.map(c => c.hotkey)).toEqual(['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 'q', '?'])
+  expect(CONTROLS.map(c => c.hotkey)).toEqual(['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'q', '?'])
   for (const speed of [1, 1.25, 1.5, 1.75, 2]) expect(controlsWidth(speed)).toBeLessThanOrEqual(CONTROL_MAX_COLUMNS)
-  expect(controlsWidth(1.5)).toBe(rowWidth(CONTROLS, CARD_PAD) + 4 + 11 * CONTROL_GAP)
+  expect(controlsWidth(1.5)).toBe(rowWidth(CONTROLS, CARD_PAD) + 4 + CONTROLS.length * CONTROL_GAP)
 })
 
 test('plainText strips markdown markers; originLabel names row and age', () => {

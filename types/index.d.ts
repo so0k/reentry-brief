@@ -52,6 +52,12 @@ export type Status = {
   message: string
   /** Base-clip seconds into the current item where a pause stopped it (0 otherwise). */
   position: number
+  /**
+   * Set while the original message of the current question is read aloud (`t`):
+   * the part being read (1-based) and how many there are. `index` stays at the
+   * question. Absent or null otherwise.
+   */
+  reading?: { part: number; parts: number } | null
 }
 
 export type DialogQuestion = {

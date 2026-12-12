@@ -219,12 +219,19 @@ export const register: Register = (on, options) => {
       index: st.index,
       items: b.items.length,
       speed: st.speed,
+      reading: st.reading,
     })
     // The controls are cards (a Button holding a Box draws no brackets and keeps one
-    // column at its left), so the whole row, rate included, is ~44 columns: one
+    // column at its left), so the whole row, rate included, is ~48 columns: one
     // centered line down to a ~50 column pane (controlsWidth in player.ts). Hotkeys
     // are not drawn on a card; the help panel (?) names every glyph and key.
     const hasOrigin = item !== undefined && item.kind === 'question' && item.originPrint !== ''
+    // The origin: the full first statement, read from the transcript on demand (cached),
+    // else the stored excerpt with its markdown stripped. Whatever is shown here is what
+    // `t` reads aloud, so the button needs only that text (not an originPrint, unlike 📍).
+    const isQuestion = item !== undefined && item.kind === 'question'
+    const fullOrigin = isQuestion ? await originText($, item.originUuid) : ''
+    const hasText = isQuestion && (fullOrigin !== '' || item.excerpt !== '')
     const card = (key: string, glyph: string, press: () => unknown, o: { dim?: boolean; bold?: boolean; color?: string } = {}) => {
       const def = CONTROLS.find(c => c.key === key)
       return (
@@ -247,16 +254,13 @@ export const register: Register = (on, options) => {
         <Text bold>{` ${formatRate(st.speed)}`}</Text>
         {card('faster', '\u{1f53c}', () => push({ type: 'faster' }))}
         {hasOrigin && card('origin', '\u{1f4cd}', () => scrollToOrigin($, item.originUuid, item.originPrint))}
+        {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading ? { bold: true, color: 'cyan' } : {})}
         {card('close', '\u2716', () => push({ type: 'close' }))}
         {card('help', '?', () => push({ type: 'help' }))}
       </Box>
     )
-    // The origin: the full first statement, read from the transcript on demand (cached),
-    // else the stored excerpt with its markdown stripped.
-    const isQuestion = item !== undefined && item.kind === 'question'
-    const fullOrigin = isQuestion ? await originText($, item.originUuid) : ''
     const originNode =
-      item === undefined || !isQuestion || (fullOrigin === '' && item.excerpt === '') ? null : (
+      item === undefined || !hasText ? null : (
         <Box flexDirection="column">
           <Text dimColor>{originLabel(item.firstRow, item.checkInsWaiting)}</Text>
           {fullOrigin !== '' ? (

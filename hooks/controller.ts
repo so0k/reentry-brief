@@ -25,7 +25,9 @@ import {
   parseSynthOutput,
   prevIndex,
   pushHistory,
+  readingBriefing,
   serverRequestLine,
+  speechParts,
   splitLines,
   stepView,
   stretchArgv,
@@ -98,6 +100,7 @@ export type Action =
   | { type: 'compute'; isOffer: boolean; isDialog: boolean }
   | { type: 'next' | 'prev' | 'replay' | 'toggle' | 'slower' | 'faster' | 'stop' }
   | { type: 'older' | 'newer' | 'help' } // history navigation, help panel
+  | { type: 'read' } // `t`: read the question's original message aloud, or stop reading
   | { type: 'dismiss' | 'close' | 'closed' | 'dialog-sync' }
 
 // Module state; `configure` resets it each time the module registers.
@@ -111,6 +114,13 @@ let playAbort: AbortController | null = null
 let isBlurred = false
 let wasAway = false
 let isBusy = false
+/**
+ * The original message being read aloud (`t`): a claim made synchronously when `t` is
+ * handled (handlers overlap), so a second `t` or an `n` sees it before the status atom
+ * does. null = not reading. `item` is the briefing item whose message it is.
+ */
+type ReadClaim = { item: number }
+let reading: ReadClaim | null = null
 let hasToastedFallback = false
 /** Playback needs macOS (afplay); set at session start, true elsewhere. */
 let isUnsupported = false
@@ -145,6 +155,7 @@ export function configure(raw: Partial<Options>): Options {
   isBlurred = false
   wasAway = false
   isBusy = false
+  reading = null
   hasToastedFallback = false
   isUnsupported = false
   toolchain = null
@@ -333,7 +344,8 @@ async function persistHistory($: Engine, list: Briefing[]): Promise<void> {
 async function pruneClips($: Engine, dropped: Briefing[]): Promise<void> {
   if (dropped.length === 0) return
   const ids = dropped.map(d => d.id)
-  for (const k of [...inflight.keys()]) if (ids.some(id => k.startsWith(`${id}:`))) inflight.delete(k)
+  // `${id}-t<item>` is the briefing derived to read one message aloud (its clips start with `${id}-` too).
+  for (const k of [...inflight.keys()]) if (ids.some(id => k.startsWith(`${id}:`) || k.startsWith(`${id}-t`))) inflight.delete(k)
   try {
     const dir = `${await clipDir($)}/clips`
     const entries = await $.fs.list(dir)
@@ -373,7 +385,8 @@ async function viewNewest($: Engine): Promise<void> {
   const view = await read($, viewA)
   if (list.length > 0 && view.viewed !== list.length - 1) {
     stopPlayback()
-    await setStatus($, { phase: 'ready', index: 0, message: '' })
+    reading = null
+    await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
     await showViewed($, list, list.length - 1)
   }
 }
@@ -429,15 +442,17 @@ async function computeOnce(
     await setStatus($, { phase: 'error', message: 'Nothing to brief yet.' })
     return null
   }
-  await setStatus($, { phase: 'summarizing', message: 'Writing the briefing...' })
+  endReading()
+  await setStatus($, { phase: 'summarizing', message: 'Writing the briefing...', reading: null })
   const digest = buildDigest(rows, opts.maxDigestChars)
   const { summary, isFallback } = await summarize($, digest, opts.model, undefined, dialog)
   if (gen !== briefGen) return null
   const now = await $.clock.now()
   const id = `${key.slice(0, 8)}${now.toString(36)}`
   const briefing = buildBriefing(id, key, summary, digest, isFallback, dialogId, now)
+  endReading() // `t` may have been pressed while the summary was being written
   await commitBriefing($, briefing)
-  await setStatus($, { phase: 'ready', index: 0, message: '' })
+  await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
   return { briefing, isActive }
 }
 
@@ -746,8 +761,16 @@ function stopPlayback(): void {
   playAbort = null
 }
 
+/** A new briefing replaces the one whose message is being read: end the audio with the claim. */
+function endReading(): void {
+  if (reading === null) return
+  reading = null
+  stopPlayback()
+}
+
 /** Plays from item `from`; `offset` (base-clip seconds, already backtracked) starts the first item mid-way. */
 async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
+  reading = null
   stopPlayback()
   const gen = playGen
   const abort = new AbortController()
@@ -755,11 +778,61 @@ async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
   const b = await read($, briefingA)
   if (b === null) return
   await markBriefed($, tokenOf(b))
+  await playLoop($, b, gen, abort, from, offset, null)
+}
+
+/** The text of a question's original message as the pane shows it: the transcript row, else the stored excerpt. */
+async function readableText($: Engine, item: Briefing['items'][number]): Promise<string> {
+  const full = await originText($, item.originUuid)
+  return full !== '' ? full : item.excerpt
+}
+
+/**
+ * Reads the claimed item's message aloud from part index `part` (`offset`: base-clip
+ * seconds into that part, for a resume). It is the same loop as a briefing, run over a
+ * briefing derived from the message, so caching, prefetch, stretch, pause and the
+ * system-voice fallback work unchanged. Parts are rebuilt from the text every time.
+ * Playback stops first and the gen is rechecked after the text arrives: a handler that
+ * overtook this one (q, another t, n) leaves nothing playing and nothing marked reading.
+ */
+async function readFrom($: Engine, claim: ReadClaim, part: number, offset = 0): Promise<void> {
+  stopPlayback()
+  const gen = playGen
+  const abort = new AbortController()
+  playAbort = abort
+  const b = await read($, briefingA)
+  const item = b?.items[claim.item]
+  const parts = item === undefined ? [] : speechParts(await readableText($, item))
+  if (gen !== playGen || reading !== claim) return
+  if (b === null || parts.length === 0) {
+    reading = null
+    await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
+    return
+  }
+  await playLoop($, readingBriefing(b, claim.item, parts), gen, abort, part, offset, claim.item)
+}
+
+/**
+ * The play loop over `b.items` from `from`. When `readItem` is set, `b` is the briefing
+ * derived to read that item's message: the status then keeps showing the item and says
+ * which part is being read, and the loop ends at ready on the item (not on the next one).
+ */
+async function playLoop(
+  $: Engine,
+  b: Briefing,
+  gen: number,
+  abort: AbortController,
+  from: number,
+  offset: number,
+  readItem: number | null,
+): Promise<void> {
   let i = Math.max(0, Math.min(from, b.items.length - 1))
   let off = offset
   while (gen === playGen && i < b.items.length) {
     const item = b.items[i] as Briefing['items'][number]
-    await setStatus($, { phase: 'synthesizing', index: i, message: '', position: 0 })
+    const shown = readItem ?? i
+    const part = readItem === null ? null : { part: i + 1, parts: b.items.length }
+    await setStatus($, { phase: 'synthesizing', index: shown, message: '', position: 0, reading: part })
     const rate = speed
     const startOff = off
     off = 0
@@ -797,7 +870,7 @@ async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
       base64 = path !== null && path !== SUPERSEDED ? await clipBase64($, path) : null
     }
     if (gen !== playGen) return
-    await setStatus($, { phase: 'playing', index: i })
+    await setStatus($, { phase: 'playing', index: shown, reading: part })
     cur = { index: i, offset: playOffset, rate: playRate, startedAt: await $.clock.now() }
     try {
       if (base64 !== null) {
@@ -812,7 +885,8 @@ async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
         await $.audio.speak(item.script, { signal: abort.signal })
       }
     } catch (err) {
-      await setStatus($, { phase: 'error', message: `Playback failed: ${String(err)}` })
+      if (readItem !== null) reading = null
+      await setStatus($, { phase: 'error', message: `Playback failed: ${String(err)}`, reading: null })
       return
     }
     if (gen !== playGen) return
@@ -820,7 +894,13 @@ async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
   }
   if (gen === playGen) {
     cur = null
-    await setStatus($, { phase: 'ready', index: Math.max(0, b.items.length - 1), message: 'Done.' })
+    if (readItem !== null) {
+      // The message is read to its end: back to the briefing at the same item, not on to the next.
+      reading = null
+      await setStatus($, { phase: 'ready', index: readItem, message: '', position: 0, reading: null })
+    } else {
+      await setStatus($, { phase: 'ready', index: Math.max(0, b.items.length - 1), message: 'Done.', reading: null })
+    }
   }
 }
 
@@ -874,16 +954,70 @@ async function handle($: Engine, a: Action): Promise<void> {
       if (to === view.viewed) return
       // Another briefing: playback of this one ends; its clips stay on disk for later.
       stopPlayback()
-      await setStatus($, { phase: 'ready', index: 0, message: '' })
+      reading = null
+      await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
       await showViewed($, list, to, view.isHelp)
       return
     }
     case 'help':
       await update($, viewA, v => ({ ...v, isHelp: !v.isHelp }))
       return
+    case 'read': {
+      if (reading !== null) {
+        // Reading (playing, paused, or the text still arriving): t again gives the briefing back at this item.
+        reading = null
+        stopPlayback()
+        await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
+        return
+      }
+      // Claim before the first await: a quick second t (or n) sees it, the atom is not written yet.
+      const claim: ReadClaim = { item: st.index }
+      reading = claim
+      // The snapshot above may predate another handler: take the item and briefing again.
+      claim.item = (await read($, statusA)).index
+      const now = await read($, briefingA)
+      const item = now?.items[claim.item]
+      if (item === undefined || item.kind !== 'question') {
+        if (reading === claim) reading = null
+        return
+      }
+      // Find out whether there is anything to read before stopping what plays now.
+      const parts = speechParts(await readableText($, item))
+      if (reading !== claim) return
+      if (parts.length === 0) {
+        reading = null
+        $.ui.toast('Nothing to read for this question.')
+        return
+      }
+      await readFrom($, claim, 0)
+      return
+    }
     case 'next':
     case 'prev': {
       if (b === null) return
+      const claim = reading
+      if (claim !== null) {
+        // Reading: n and p move by part. Decided inside the functional write, so a double tap
+        // moves twice and a tap after the end finds nothing to move.
+        let isEnd = false
+        const moved = await update($, statusA, (s): Status => {
+          const r = s.reading
+          if (r === null || r === undefined) return s // the text has not arrived yet: nothing to move
+          const part = a.type === 'next' ? r.part + 1 : Math.max(1, r.part - 1)
+          if (part > r.parts) {
+            isEnd = true
+            return { ...s, speed, phase: 'ready', message: '', position: 0, reading: null }
+          }
+          return { ...s, speed, reading: { part, parts: r.parts } }
+        })
+        if (isEnd) {
+          if (reading === claim) reading = null
+          stopPlayback()
+          return
+        }
+        if (moved.reading !== null && moved.reading !== undefined) await readFrom($, claim, moved.reading.part - 1)
+        return
+      }
       // Step from the stored index (survives a reload); the functional write makes
       // a double tap advance twice even though handlers overlap.
       const last = b.items.length - 1
@@ -899,13 +1033,25 @@ async function handle($: Engine, a: Action): Promise<void> {
       return
     }
     case 'replay':
+      if (reading !== null) {
+        // Replays the part being read (nothing yet while the text is still arriving).
+        if (st.reading) await readFrom($, reading, st.reading.part - 1)
+        return
+      }
       if (b !== null) await playFrom($, st.index)
       return
     case 'toggle':
       if (st.phase === 'playing' || st.phase === 'synthesizing') {
         const at = (await positionNow($)) ?? 0
         stopPlayback()
+        // Paused before the text of a just-pressed `t` arrived: that reading must not start.
+        if (reading !== null && !st.reading) reading = null
         await setStatus($, { phase: 'paused', position: at })
+      } else if (reading !== null) {
+        // Paused mid-part: resume that part, a little before where it stopped.
+        if (st.reading && st.phase === 'paused') {
+          await readFrom($, reading, st.reading.part - 1, tailStart(st.position ?? 0))
+        }
       } else if (b !== null) {
         // Resume from where the pause stopped it (a little before, so no word is lost).
         await playFrom($, st.index, st.phase === 'paused' ? tailStart(st.position ?? 0) : 0)
@@ -918,13 +1064,19 @@ async function handle($: Engine, a: Action): Promise<void> {
       await setStatus($, {})
       if (b !== null && (st.phase === 'playing' || st.phase === 'synthesizing')) {
         // Carry on from where the listener is, at the new rate.
-        await playFrom($, st.index, tailStart(at ?? 0))
+        if (reading !== null) {
+          if (st.reading) await readFrom($, reading, st.reading.part - 1, tailStart(at ?? 0))
+        } else {
+          await playFrom($, st.index, tailStart(at ?? 0))
+        }
       }
       return
     }
     case 'stop': {
       const at = (await positionNow($)) ?? 0
       stopPlayback()
+      // A claim whose text had not arrived yet has no status to come back to.
+      if (reading !== null && !st.reading) reading = null
       await setStatus($, { phase: 'paused', position: at })
       return
     }
@@ -938,15 +1090,17 @@ async function handle($: Engine, a: Action): Promise<void> {
       // The pane is gone by some route (Escape, mouse, q, our own close): stop talking.
       stopPlayback()
       await update($, viewA, v => ({ ...v, isHelp: false }))
-      if (st.phase === 'playing' || st.phase === 'synthesizing') {
-        await setStatus($, { phase: 'ready', message: '' })
+      if (st.phase === 'playing' || st.phase === 'synthesizing' || reading !== null || st.reading) {
+        reading = null
+        await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
       }
       return
     case 'close':
       // Our own $.ui.close is not heard by our ui.close hook (that one catches the
       // person's close: Escape, the close mark, a mouse click), so stop here too.
       stopPlayback()
-      await setStatus($, { phase: 'ready' })
+      reading = null
+      await setStatus($, { phase: 'ready', reading: null })
       await update($, viewA, v => ({ ...v, isHelp: false }))
       await $.ui.close({ id: PANE })
       return
@@ -1078,7 +1232,8 @@ export async function start($: Engine): Promise<void> {
   if (Number.isFinite(prior.speed) && !SEED_SPEEDS.includes(prior.speed)) {
     speed = nearestPreset(prior.speed)
   }
-  await setStatus($, { phase: 'idle' })
+  // A reading is not resumable across a reload (nothing plays any more): clear it.
+  await setStatus($, { phase: 'idle', reading: null })
   await restoreHistory($).catch(() => undefined)
   try {
     const saved = await $.store.get(`briefed:${await $.session.id()}`)

@@ -1,6 +1,6 @@
 {
   "name": "reentry-brief",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Spoken re-entry briefing: when you come back to this session, hear every question still waiting on you, with the shorthand expanded, plus what was done meanwhile.",
   "types": "./types/index.d.ts",
   "userConfig": {

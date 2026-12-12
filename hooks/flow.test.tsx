@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 
 import { configure } from './controller'
-import { CONTROLS, CONTROL_MAX_COLUMNS, controlsWidth } from './player'
+import { CONTROLS, CONTROL_MAX_COLUMNS, controlsWidth, speechParts } from './player'
 
 // The test environment has timers; the declaration kit does not type them.
 declare function setTimeout(fn: () => void, ms: number): unknown
@@ -368,11 +368,14 @@ test('the above-dialog strip is at most 12 rows and has clickable keyed buttons'
     updates: '',
   })
   const r = rig(on, { transcript: CARRY, summary, holdPlay: true })
-  const open = new Promise<{ result: Record<string, never> }>(() => undefined)
+  let releaseCall: () => void = () => undefined
+  const open = new Promise<{ result: Record<string, never> }>(res => {
+    releaseCall = () => res({ result: {} })
+  })
   on('tool.call', () => open)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   // the briefing is built for this open dialog, so the strip is current
-  void $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_dlg', questions: [{ question: 'Which log level?', header: 'Log', multiSelect: false, options: [{ label: 'info', description: 'quiet' }] }] } as never)
+  const call = $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_dlg', questions: [{ question: 'Which log level?', header: 'Log', multiSelect: false, options: [{ label: 'info', description: 'quiet' }] }] } as never)
   await new Promise<void>(res => setTimeout(res, 20))
   await $.command.run({ command: 'reentry', args: '' } as Parameters<typeof $.command.run>[0])
   await until(() => r.played.length >= 1)
@@ -402,6 +405,8 @@ test('the above-dialog strip is at most 12 rows and has clickable keyed buttons'
   await ui.press({ key: 'strip-slower' })
   await ui.unmount()
   for (const rel of r.releases) rel()
+  releaseCall()
+  await call
 })
 
 test('control-file commands are consumed (read, then deleted) and applied', async ($, on) => {
@@ -523,10 +528,13 @@ test('the strip for a 4-question dialog fits the row budget and shows the rate',
     updates: '',
   })
   const r = rig(on, { transcript: CARRY, summary, holdPlay: true })
-  const open = new Promise<{ result: Record<string, never> }>(() => undefined)
+  let releaseCall: () => void = () => undefined
+  const open = new Promise<{ result: Record<string, never> }>(res => {
+    releaseCall = () => res({ result: {} })
+  })
   on('tool.call', () => open)
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
-  void $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_four', questions: four } as never)
+  const call = $.tool.call({ tool: 'AskUserQuestion', tool_use_id: 'toolu_four', questions: four } as never)
   await new Promise<void>(res => setTimeout(res, 20))
   await $.command.run({ command: 'reentry', args: '' } as Parameters<typeof $.command.run>[0])
   await until(() => r.played.length >= 1)
@@ -549,6 +557,8 @@ test('the strip for a 4-question dialog fits the row budget and shows the rate',
   expect(fast).toBeDefined()
   await ui.unmount()
   for (const rel of r.releases) rel()
+  releaseCall()
+  await call
 })
 
 test('the persistent server renders at 1x by id; ffmpeg stretches; no one-shot synth', async ($, on) => {
@@ -870,4 +880,313 @@ test('configured paths win over auto-detection', { options: { pythonPath: '/opt/
   await until(() => r.played.length >= 3)
   expect(r.argvs[0]?.[0]).toBe('/opt/py/bin/python')
   expect(r.argvs.some(a => a[0] === '/opt/ff/ffmpeg')).toBe(true)
+})
+
+// ---- t: read the original message aloud --------------------------------------------------
+
+const para = (n: number): string => `Paragraph ${n} says ${'word '.repeat(60)}end${n}.`
+// Three paragraphs of ~300 characters: too long to merge (400), so three parts.
+const MESSAGE = [para(1), para(2), para(3)].join('\n\n')
+const MESSAGE_PARTS = speechParts(MESSAGE)
+const MESSAGE_TRANSCRIPT = [userRow('u1', 'hi'), claudeRow('a9', MESSAGE)].join('\n')
+
+/** The `text` of every request the synth (one-shot python helper) received. */
+const synthTexts = (r: Rig): string[] =>
+  r.stdins.flatMap(line => {
+    try {
+      const text = (JSON.parse(line) as { text?: unknown }).text
+      return typeof text === 'string' ? [text] : []
+    } catch {
+      return []
+    }
+  })
+
+const mountPane = ($: Parameters<Body>[0]) => $.ui.mount({ ...PANE })
+type PaneUi = Awaited<ReturnType<typeof mountPane>>
+
+async function reading(
+  $: Parameters<Body>[0],
+  on: Parameters<Body>[1],
+  o: Opts = {},
+): Promise<{ clock: ReturnType<typeof mock.clock>; r: Rig; ui: PaneUi; at: (re: RegExp) => Promise<void>; quiet: () => Promise<void> }> {
+  const clock = mock.clock(on)
+  const r = rig(on, { holdPlay: true, seed: { 'history:sess-1': [questionBriefing('a9', 'short stored excerpt')] }, transcript: MESSAGE_TRANSCRIPT, ...o })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE })
+  // the pane renders as a whole (the origin text is awaited inside the render)
+  await waitFor(() => hasText(ui, /Seed headline/))
+  const at = (re: RegExp) => waitFor(() => hasText(ui, re))
+  // lets pending handlers and timers run, then reports nothing more happening
+  const quiet = () => new Promise<void>(res => setTimeout(res, 80))
+  return { clock, r, ui, at, quiet }
+}
+
+test('speechParts of the test message are three parts', () => {
+  expect(MESSAGE_PARTS.length).toBe(3)
+})
+
+test('t reads the parts in order, then stops at ready on the same item and never plays the next one', async ($, on) => {
+  const { r, ui, at, quiet } = await reading($, on)
+  expect(await ui.findAll({ type: 'Button' }).then(bs => bs.map(b => b.key))).toContain('read')
+  await ui.press({ key: 'read' })
+  await at(/item 1\/3 · reading 1\/3/)
+  expect(r.played.length).toBe(1)
+  r.releases[0]?.()
+  await at(/reading 2\/3/)
+  expect(r.played.length).toBe(2)
+  r.releases[1]?.()
+  await at(/reading 3\/3/)
+  r.releases[2]?.()
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await quiet()
+  expect(await hasText(ui, /item 1\/3/)).toBe(true)
+  expect(await hasText(ui, /^ready$/)).toBe(true)
+  // exactly the parts were sent to the synth, in order; the overview/updates scripts never were
+  expect(synthTexts(r)).toEqual(MESSAGE_PARTS)
+  expect(r.played.length).toBe(3)
+  // the clips are named after the briefing and the item: pruned together with the briefing
+  expect(r.argvs.some(a => a.some(x => /\/clips\/seed1-t0-0-base-am_michael-/.test(x)))).toBe(true)
+  await ui.unmount()
+})
+
+test('while reading n and p move by part, a double tap moves twice, p on the first restarts, n on the last ends', async ($, on) => {
+  const { r, ui, at, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'next' })
+  await at(/reading 2\/3/)
+  await ui.press({ key: 'prev' })
+  await at(/reading 1\/3/)
+  const before = r.played.length
+  await ui.press({ key: 'prev' }) // first part: restarts it
+  await waitFor(async () => r.played.length > before)
+  await at(/reading 1\/3/)
+  expect(r.played.length).toBe(before + 1)
+  await ui.press({ key: 'next' })
+  await ui.press({ key: 'next' }) // double tap: two parts
+  await at(/reading 3\/3/)
+  await quiet()
+  expect(await hasText(ui, /reading 3\/3/)).toBe(true)
+  await ui.press({ key: 'next' }) // last part: the reading ends
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await quiet()
+  expect(await hasText(ui, /^ready$/)).toBe(true)
+  expect(await hasText(ui, /item 1\/3/)).toBe(true)
+  const done = r.played.length
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(done) // nothing went on to another item
+  expect(synthTexts(r).every(t => MESSAGE_PARTS.includes(t))).toBe(true)
+  await ui.unmount()
+})
+
+test('r replays the current part', async ($, on) => {
+  const { r, ui, at } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'next' })
+  await at(/reading 2\/3/)
+  const before = r.played.length
+  await ui.press({ key: 'replay' })
+  await waitFor(async () => r.played.length > before)
+  expect(r.played.length).toBe(before + 1)
+  expect(await hasText(ui, /reading 2\/3/)).toBe(true)
+  await ui.unmount()
+})
+
+test('s pauses a reading mid-part and resumes that part from the paused position', async ($, on) => {
+  const { clock, r, ui, at, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await clock.advance(2000)
+  await ui.press({ key: 'toggle' })
+  await at(/^paused$/)
+  expect(await hasText(ui, /reading 1\/3/)).toBe(true) // paused, still reading
+  await quiet()
+  expect(tails(r).length).toBe(0)
+  await clock.advance(10000) // paused time does not count
+  await ui.press({ key: 'toggle' })
+  await until(() => r.played.length >= 2)
+  expect(r.played.length).toBe(2)
+  const argv = tails(r)[0] as string[]
+  expect(argv[argv.indexOf('-ss') + 1]).toBe('2.75')
+  expect(argv[argv.indexOf('-i') + 1]).toMatch(/seed1-t0-0-base-/) // part 1's clip, not another item's
+  expect(await hasText(ui, /reading 1\/3/)).toBe(true)
+  await ui.unmount()
+})
+
+test('a speed change mid-part carries on from the position at the new rate', async ($, on) => {
+  const { clock, r, ui, at } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'next' })
+  await at(/reading 2\/3/)
+  await clock.advance(2000)
+  await ui.press({ key: 'faster' })
+  await until(() => tails(r).length >= 1)
+  const argv = tails(r)[0] as string[]
+  expect(argv[argv.indexOf('-ss') + 1]).toBe('2.75')
+  expect(argv).toContain('atempo=1.75')
+  expect(argv[argv.indexOf('-i') + 1]).toMatch(/seed1-t0-1-base-/)
+  await at(/reading 2\/3/)
+  await ui.unmount()
+})
+
+test('t again stops the reading (playing or paused) and returns to the briefing at the same item', async ($, on) => {
+  const { r, ui, at, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'read' })
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await quiet()
+  expect(await hasText(ui, /^ready$/)).toBe(true)
+  expect(await hasText(ui, /item 1\/3/)).toBe(true)
+  const stopped = r.played.length
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(stopped)
+  // paused, then t
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'toggle' })
+  await at(/^paused$/)
+  await ui.press({ key: 'read' })
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await at(/^ready$/)
+  await ui.unmount()
+})
+
+test('closing the pane, or moving to another briefing, clears the reading', async ($, on) => {
+  const other = { ...seedBriefing(2, 5), id: 'seed2' }
+  const { r, ui, at, quiet } = await reading($, on, {
+    seed: { 'history:sess-1': [other, questionBriefing('a9', 'x')] },
+  })
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'older' })
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await at(/Briefing 1\/2/)
+  await ui.press({ key: 'newer' })
+  await at(/Briefing 2\/2/)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await ui.press({ key: 'close' })
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await quiet()
+  expect(await hasText(ui, /^ready$/)).toBe(true)
+  const n = r.played.length
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(n)
+  await ui.unmount()
+})
+
+test('with no transcript row the stored excerpt is read, markdown stripped', async ($, on) => {
+  const { r, ui, at } = await reading($, on, {
+    seed: { 'history:sess-1': [questionBriefing('gone', 'Use **redis** [docs](https://x.y) or see https://x.y/z')] },
+    transcript: TRANSCRIPT,
+  })
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/1/)
+  expect(synthTexts(r)).toEqual(['Use redis docs or see link'])
+  await ui.unmount()
+})
+
+test('nothing to read: no button without text; text of only symbols gives a toast and no audio', async ($, on) => {
+  const none = await reading($, on, {
+    seed: { 'history:sess-1': [questionBriefing('gone', '')] },
+    transcript: TRANSCRIPT,
+  })
+  expect(await hasText(none.ui, /First asked/)).toBe(false) // no origin text to show either
+  expect((await none.ui.findAll({ type: 'Button' })).map(b => b.key)).not.toContain('read')
+  await none.ui.unmount()
+})
+
+test('a message of only symbols: the button is there, t toasts and plays nothing', async ($, on) => {
+  const { r, ui, quiet } = await reading($, on, {
+    seed: { 'history:sess-1': [questionBriefing('gone', '---\n\n***')] },
+    transcript: TRANSCRIPT,
+  })
+  await ui.press({ key: 'read' })
+  await waitFor(async () => r.toasts.length > 0)
+  expect(r.toasts).toEqual(['Nothing to read for this question.'])
+  await quiet()
+  expect(r.played.length).toBe(0)
+  expect(await hasText(ui, /reading/)).toBe(false)
+  await ui.unmount()
+})
+
+test('the read button is absent for an item that is not a question', async ($, on) => {
+  const { ui } = await reading($, on, { seed: { 'history:sess-1': [seedBriefing(1, 0)] } })
+  await waitFor(() => hasText(ui, /Seed headline 1/))
+  expect((await ui.findAll({ type: 'Button' })).map(b => b.key)).not.toContain('read')
+  await ui.unmount()
+})
+
+test('quick t, t: the second t cancels the first; nothing plays and nothing stays marked reading', async ($, on) => {
+  const { r, ui, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await ui.press({ key: 'read' })
+  await quiet()
+  // the first may already have started a clip when the second arrived; it is stopped
+  expect(await hasText(ui, /reading/)).toBe(false)
+  expect(await hasText(ui, /^ready$/)).toBe(true)
+  const n = r.played.length
+  expect(n).toBeLessThanOrEqual(1)
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(n)
+  await ui.unmount()
+})
+
+test('quick t, n and t, q leave neither stale audio nor a stale reading', async ($, on) => {
+  const { r, ui, at, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await ui.press({ key: 'next' })
+  await quiet()
+  // n found nothing to move yet, or moved one part: either way one reading, on the same item
+  expect(await hasText(ui, /item 1\/3 · reading [12]\/3/)).toBe(true)
+  await ui.press({ key: 'close' })
+  await waitFor(async () => !(await hasText(ui, /reading/)))
+  await quiet()
+  const n = r.played.length
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(n)
+  expect(await hasText(ui, /reading/)).toBe(false)
+  // t then q straight away
+  await ui.press({ key: 'read' })
+  await ui.press({ key: 'close' })
+  await quiet()
+  expect(await hasText(ui, /reading/)).toBe(false)
+  const m = r.played.length
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(m)
+  await at(/^ready$/)
+  await ui.unmount()
+})
+
+test('a new briefing computed during a reading ends its audio too', async ($, on) => {
+  const { r, ui, at, quiet } = await reading($, on)
+  await ui.press({ key: 'read' })
+  await at(/reading 1\/3/)
+  await waitFor(async () => r.played.length === 1)
+  // a dialog the briefing does not cover is drawn: its strip asks for a new briefing
+  const strip = await $.ui.mount({
+    plugin: 'reentry-brief',
+    component: 'AskUserQuestion',
+    requestId: 'toolu_new',
+    surface: 'terminal',
+    props: { tool: 'AskUserQuestion', questions: [], tool_use_id: 'toolu_new' },
+  } as never)
+  await at(/Briefing 2\/2/)
+  await quiet()
+  expect(r.prompts.length).toBe(1)
+  expect(await hasText(ui, /reading/)).toBe(false)
+  for (const rel of r.releases) rel()
+  await quiet()
+  expect(r.played.length).toBe(1) // part 2 never started
+  await strip.unmount()
+  await ui.unmount()
 })

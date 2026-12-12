@@ -97,7 +97,7 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 
 ## Pane, keys and history
 
-The pane body (headline, item list, the item's script and, for a question, where it was first asked) scrolls; the header `Briefing 2/5 · 14:32 · item 3/6 · 1.5×` and one centered row of icon buttons are pinned at the bottom of the pane, right above the prompt (the body is the pane's one `overflowY="scroll"` Box; what is stacked below it stays put). The buttons are cards (a Button that holds a Box draws no `[ ]` brackets, only one column at its left), so the whole row, rate included, is 44 columns and stays on one line down to a ~50 column pane. The hotkeys are not drawn on the buttons; `?` names each. Keys work while the pane has focus:
+The pane body (headline, item list, the item's script and, for a question, where it was first asked) scrolls; the header `Briefing 2/5 · 14:32 · item 3/6 · 1.5×` and one centered row of icon buttons are pinned at the bottom of the pane, right above the prompt (the body is the pane's one `overflowY="scroll"` Box; what is stacked below it stays put). The buttons are cards (a Button that holds a Box draws no `[ ]` brackets, only one column at its left), so the whole row, rate included, is 48 columns (49 at 1.25× and 1.75×) and stays on one line down to a ~50 column pane. The hotkeys are not drawn on the buttons; `?` names each. Keys work while the pane has focus:
 
 | key | icon | action |
 | --- | --- | --- |
@@ -110,8 +110,11 @@ The pane body (headline, item list, the item's script and, for a question, where
 | `-` | 🔽 | slower (stops at 1×); the current rate is shown between 🔽 and 🔼 |
 | `=` | 🔼 | faster (wraps 2× back to 1×) |
 | `o` | 📍 | scroll the transcript to where the question was first raised (questions with an origin only) |
+| `t` | 🔊 | read the original message shown for the question aloud; press again to stop (questions with text to read only) |
 | `q` | ✖ | close (Escape also closes; closing by any route stops playback) |
 | `?` | ? | toggle the help panel (keys, presets, strip, `/reentry`) |
+
+Reading the original message (`t`): the pane reads, word for word and with no model call, the message it shows under "First asked" (the transcript row, or the stored excerpt when that row cannot be found). It is read in parts of roughly 400 characters, split at paragraphs and sentence ends, at the current speed and with the same voice and fallbacks as the briefing. Fenced code blocks and tables are not read; "Code block skipped." or "Table skipped." is said in their place, and a link is read as its text (a bare URL as "link"). While it reads, the header ends with `· reading 2/7`; `n` and `p` move by part (`n` on the last part ends the reading, `p` on the first restarts it), `r` repeats the part, `s` pauses and resumes it, and `-` and `=` change the rate from where you are. `t` again, closing the pane, or changing briefing stops it. When the last part ends, the briefing is back at the same question and does not go on to the next item.
 
 The Button API has no tooltip prop, so the help panel is where each icon is named. n/p/r/s and the speed keys act on the viewed briefing.
 
