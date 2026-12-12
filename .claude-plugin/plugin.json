@@ -1,0 +1,69 @@
+{
+  "name": "reentry-brief",
+  "version": "0.4.0",
+  "description": "Spoken re-entry briefing: when you come back to this session, hear every question still waiting on you, with the shorthand expanded, plus what was done meanwhile.",
+  "types": "./types/index.d.ts",
+  "userConfig": {
+    "model": {
+      "type": "string",
+      "title": "Summarizer model",
+      "description": "Model that writes the briefing script.",
+      "options": [
+        "haiku",
+        "sonnet"
+      ],
+      "default": "haiku"
+    },
+    "pythonPath": {
+      "type": "string",
+      "title": "Python interpreter",
+      "description": "Interpreter that has kokoro_onnx and numpy installed. Empty = auto-detect: ~/.cache/reentry-brief/venv/bin/python (made by setup.sh) if it exists, else python3.",
+      "default": ""
+    },
+    "ffmpegPath": {
+      "type": "string",
+      "title": "ffmpeg binary",
+      "description": "Used to time-stretch the 1x Kokoro clip to the speed presets (atempo). Empty = auto-detect: ffmpeg on PATH, then /opt/homebrew/bin and /usr/local/bin. If it fails or is missing, playback stays at 1x.",
+      "default": ""
+    },
+    "voice": {
+      "type": "string",
+      "title": "Kokoro voice",
+      "description": "Voice name from the Kokoro voices file.",
+      "default": "am_michael"
+    },
+    "speed": {
+      "type": "number",
+      "title": "Speech speed",
+      "description": "Initial playback rate. Presets: 1, 1.25, 1.5, 1.75, 2 (any other value snaps to the nearest). In the pane, = steps up and wraps 2 to 1; - steps down and stops at 1.",
+      "default": 1.5
+    },
+    "autoPlay": {
+      "type": "boolean",
+      "title": "Auto-play on return",
+      "description": "When you return to a session with an unheard briefing, open the pane and play at once. Off: show a band and a toast instead.",
+      "default": false
+    },
+    "autoPlayOnDialog": {
+      "type": "boolean",
+      "title": "Auto-play on a waiting dialog",
+      "description": "When you return to a session that is waiting on an AskUserQuestion dialog, open the pane and play at once, dialog questions first.",
+      "default": true
+    },
+    "maxDigestChars": {
+      "type": "number",
+      "title": "Max digest characters",
+      "description": "Cap on the conversation text sent to the summarizer (newest kept).",
+      "default": 300000
+    }
+  },
+  "license": "MIT",
+  "author": {
+    "name": "so0k"
+  },
+  "homepage": "https://github.com/so0k/reentry-brief",
+  "repository": "https://github.com/so0k/reentry-brief",
+  "network": {
+    "hosts": []
+  }
+}

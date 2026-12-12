@@ -1,0 +1,9 @@
+# The engine writes the typings here; never commit them.
+.claude-plugin/types/
+# Rendered clips and plugin data
+data/
+*.wav
+*.part
+node_modules/
+.DS_Store
+*.log

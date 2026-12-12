@@ -1,0 +1,6 @@
+{
+  "name": "reentry-brief",
+  "owner": { "name": "so0k" },
+  "description": "Spoken re-entry briefing for Claude Code sessions.",
+  "plugins": [{ "name": "reentry-brief", "source": "./" }]
+}

@@ -1,0 +1,507 @@
+// Pure helpers for the player: items, speed, clip names, synth protocol.
+import type { Briefing, Item } from '../types'
+import { excerptOf, fingerprint } from './digest'
+import type { Digest } from './digest'
+import type { Summary } from './summarize'
+
+/** Playback rates: Kokoro renders once at 1x, ffmpeg time-stretches to the others. */
+export const PRESETS: readonly number[] = [1, 1.25, 1.5, 1.75, 2]
+export const SEED_SPEED = 1.5
+/** Speeds an untouched status atom held in earlier versions (1.4) or holds now (1.5). */
+export const SEED_SPEEDS: readonly number[] = [1.5, 1.4]
+
+/** The preset nearest to `n` (1.4 -> 1.5, 1.6 -> 1.5, 5 -> 2, junk -> 1.5). */
+export function nearestPreset(n: number): number {
+  if (!Number.isFinite(n)) return SEED_SPEED
+  let best = PRESETS[0] as number
+  for (const p of PRESETS) if (Math.abs(p - n) < Math.abs(best - n)) best = p
+  return best
+}
+
+/** `=`: the next faster preset; past the fastest it wraps back to 1x. */
+export function nextPresetUp(speed: number): number {
+  const at = PRESETS.indexOf(nearestPreset(speed))
+  return PRESETS[(at + 1) % PRESETS.length] as number
+}
+
+/** `-`: the next slower preset; it stops at 1x. */
+export function nextPresetDown(speed: number): number {
+  const at = PRESETS.indexOf(nearestPreset(speed))
+  return PRESETS[Math.max(0, at - 1)] as number
+}
+
+/** "1.5×", "1×", "1.25×". */
+export const formatRate = (speed: number): string => `${nearestPreset(speed)}\u00d7`
+
+const plural = (n: number, word: string): string => `${n} ${word}${n === 1 ? '' : 's'}`
+
+/** "first raised three check-ins ago" style age of an open question. */
+export function ageText(checkIns: number): string {
+  if (checkIns <= 0) return 'raised since your last prompt'
+  return `first raised ${plural(checkIns, 'check-in')} ago`
+}
+
+/** Dialog questions first, then the oldest carry-overs, then newer ones. */
+export function orderQuestions(questions: Summary['questions']): Summary['questions'] {
+  return questions
+    .map((q, i) => ({ q, i }))
+    .sort(
+      (a, b) =>
+        Number(b.q.isInDialog) - Number(a.q.isInDialog) ||
+        a.q.firstRow - b.q.firstRow ||
+        a.i - b.i,
+    )
+    .map(x => x.q)
+}
+
+/** Items: headline with counts, each question (dialog, oldest, newer), then the catch-up. */
+export function buildItems(summary: Summary, digest: Digest): Item[] {
+  const questions = orderQuestions(summary.questions)
+  const n = questions.length
+  // The headline is told not to count; if it does anyway, don't say the count twice.
+  const headlineCounts = /\b(waiting|pending|open)\b/i.test(summary.headline) && /\b(\d+|one|two|three|four|five|six|no|nothing)\b/i.test(summary.headline)
+  const counts = headlineCounts
+    ? ''
+    : n === 0
+      ? 'Nothing is waiting on you.'
+      : `${plural(n, 'question')} waiting on you.`
+  const blank = { checkInsWaiting: 0, isInDialog: false, originUuid: '', originPrint: '' }
+  const items: Item[] = [
+    {
+      kind: 'headline',
+      title: 'Overview',
+      script: [summary.headline, counts].filter(s => s !== '').join(' '),
+      excerpt: '',
+      firstRow: 0,
+      ...blank,
+    },
+  ]
+  questions.forEach((q, i) => {
+    const origin = digest.rows[q.firstRow - 1]
+    items.push({
+      kind: 'question',
+      title: `${i + 1}. ${q.label}`,
+      script: `Question ${i + 1} of ${n}. ${q.script}`,
+      excerpt: excerptOf(digest, q.firstRow),
+      firstRow: q.firstRow,
+      checkInsWaiting: q.checkInsWaiting,
+      isInDialog: q.isInDialog,
+      originUuid: origin?.uuid ?? '',
+      originPrint: origin === undefined ? '' : fingerprint(origin.text),
+    })
+  })
+  if (summary.updates !== '') {
+    items.push({
+      kind: 'updates',
+      title: 'What happened meanwhile',
+      script: `Meanwhile. ${summary.updates}`,
+      excerpt: '',
+      firstRow: 0,
+      ...blank,
+    })
+  }
+  return items
+}
+
+export function buildBriefing(
+  id: string,
+  key: string,
+  summary: Summary,
+  digest: Digest,
+  isFallback: boolean,
+  dialogId = '',
+  createdAt = 0,
+): Briefing {
+  return {
+    id,
+    createdAt,
+    key,
+    dialogId,
+    headline: summary.headline,
+    items: buildItems(summary, digest),
+    questionCount: summary.questions.length,
+    hasUpdates: summary.updates !== '',
+    isFallback,
+  }
+}
+
+/** A short stable hash for clip names (script text changes -> new clip). */
+export function hashText(text: string): string {
+  let h = 5381
+  for (let i = 0; i < text.length; i++) h = ((h * 33) ^ text.charCodeAt(i)) >>> 0
+  return h.toString(36)
+}
+
+const safeVoiceOf = (voice: string): string => voice.replace(/[^A-Za-z0-9_-]/g, '')
+
+/** Kokoro's 1x render of an item (shared by every rate). */
+export function baseClipPath(dir: string, briefingId: string, index: number, voice: string, script: string): string {
+  return `${dir}/clips/${briefingId}-${index}-base-${safeVoiceOf(voice)}-${hashText(script)}.wav`
+}
+
+/** The time-stretched clip for a preset (rate 1 is the base clip itself). */
+export function clipPath(
+  dir: string,
+  briefingId: string,
+  index: number,
+  rate: number,
+  voice: string,
+  script: string,
+): string {
+  if (rate === 1) return baseClipPath(dir, briefingId, index, voice, script)
+  return `${dir}/clips/${briefingId}-${index}-x${rate}-${safeVoiceOf(voice)}-${hashText(script)}.wav`
+}
+
+/** ffmpeg argv that stretches `input` to `rate` into `out` (format forced: `out` may end in .part). */
+export const stretchArgv = (ffmpeg: string, input: string, rate: number, out: string): string[] => [
+  ffmpeg, '-loglevel', 'error', '-y', '-i', input, '-filter:a', `atempo=${rate}`, '-f', 'wav', out,
+]
+
+/** Seconds to rewind on a speed change or resume, so no word is lost. */
+export const BACKTRACK_S = 0.25
+/** A tail clip shorter than this means the position was already at the end. */
+export const MIN_TAIL_S = 0.05
+
+/** Base-clip position (seconds) of a clip started at base offset `offset` at `startedAt` (ms), playing at `rate`. */
+export const basePosition = (offset: number, startedAt: number, now: number, rate: number): number =>
+  offset + Math.max(0, now - startedAt) / 1000 * rate
+
+/** Where a tail starts: the position minus the backtrack, never below 0 (rounded to ms). */
+export const tailStart = (position: number): number =>
+  Math.round(Math.max(0, position - BACKTRACK_S) * 1000) / 1000
+
+/** ffmpeg argv: the base clip from `start` seconds on, stretched to `rate` (rate 1: no filter). Format forced for `.part`. */
+export const tailArgv = (ffmpeg: string, base: string, start: number, rate: number, out: string): string[] => [
+  ffmpeg, '-loglevel', 'error', '-y', '-ss', String(start), '-i', base,
+  ...(rate === 1 ? [] : ['-filter:a', `atempo=${rate}`]),
+  '-f', 'wav', out,
+]
+
+/** Where the tail of item `i` is written (overwritten by each speed change). */
+export const tailPath = (dir: string, briefingId: string, index: number): string =>
+  `${dir}/clips/${briefingId}-${index}-tail.wav`
+
+/** Seconds of audio in a base64 WAV (header only); null when it does not parse. */
+export function wavSeconds(base64: string): number | null {
+  try {
+    const bin = atob(base64.slice(0, 1024))
+    if (bin.slice(0, 4) !== 'RIFF') return null
+    const u32 = (at: number): number =>
+      (bin.charCodeAt(at) | (bin.charCodeAt(at + 1) << 8) | (bin.charCodeAt(at + 2) << 16) | (bin.charCodeAt(at + 3) << 24)) >>> 0
+    const byteRate = u32(28)
+    const at = bin.indexOf('data')
+    if (byteRate === 0 || at < 0) return null
+    return u32(at + 4) / byteRate
+  } catch {
+    return null
+  }
+}
+
+export type SynthRequest = {
+  text: string
+  voice: string
+  speed: number
+  lang: string
+  out: string
+}
+
+export const synthStdin = (req: SynthRequest): string => JSON.stringify(req)
+
+export type ServerReply = { id: string; out?: string; seconds?: number; error?: string }
+
+/** One request line for tts/kokoro_server.py (always 1x; newline-terminated). */
+export const serverRequestLine = (id: string, text: string, voice: string, out: string): string =>
+  `${JSON.stringify({ id, text, voice, lang: 'en-us', out })}\n`
+
+/** Splits buffered stdout into whole lines and the unfinished rest. */
+export function splitLines(buf: string): { lines: string[]; rest: string } {
+  const parts = buf.split('\n')
+  const rest = parts.pop() ?? ''
+  return { lines: parts.map(l => l.trim()).filter(l => l !== ''), rest }
+}
+
+/** A server stdout line as a reply; null for anything else (library noise). */
+export function parseServerLine(line: string): ServerReply | null {
+  if (line[0] !== '{') return null
+  try {
+    const v = JSON.parse(line) as { id?: unknown; out?: unknown; seconds?: unknown; error?: unknown }
+    if (typeof v.id !== 'string') return null
+    return {
+      id: v.id,
+      out: typeof v.out === 'string' ? v.out : undefined,
+      seconds: typeof v.seconds === 'number' ? v.seconds : undefined,
+      error: typeof v.error === 'string' ? v.error : undefined,
+    }
+  } catch {
+    return null
+  }
+}
+
+/** Parses synth.py's stdout line `{out, seconds}`; null when it is not that. */
+export function parseSynthOutput(stdout: string): { out: string; seconds: number } | null {
+  const lines = stdout.trim().split('\n')
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = (lines[i] ?? '').trim()
+    if (line[0] !== '{') continue
+    try {
+      const v = JSON.parse(line) as { out?: unknown; seconds?: unknown; error?: unknown }
+      if (typeof v.out === 'string' && typeof v.seconds === 'number') {
+        return { out: v.out, seconds: v.seconds }
+      }
+    } catch {
+      return null
+    }
+  }
+  return null
+}
+
+export const nextIndex = (index: number, count: number): number =>
+  Math.min(Math.max(index + 1, 0), count)
+
+export const prevIndex = (index: number): number => Math.max(index - 1, 0)
+
+/** Rex: is `blockId` the focused block of the active window in `rex session inspect --json`? */
+export function isBlockFocused(inspect: unknown, blockId: string): boolean | null {
+  if (typeof inspect !== 'object' || inspect === null) return null
+  const v = inspect as {
+    active_window_id?: string
+    windows?: { window_id?: string; focused_block_id?: string; layers?: unknown }[]
+  }
+  if (!Array.isArray(v.windows)) return null
+  const mine = v.windows.find(w => JSON.stringify(w.layers ?? '').includes(blockId))
+  if (mine === undefined) return null
+  return mine.window_id === v.active_window_id && mine.focused_block_id === blockId
+}
+
+export type ControlCommand = 'play' | 'next' | 'prev' | 'replay' | 'faster' | 'slower' | 'stop' | 'toggle'
+const CONTROL_COMMANDS: readonly string[] = [
+  'play',
+  'next',
+  'prev',
+  'replay',
+  'faster',
+  'slower',
+  'stop',
+  'toggle',
+]
+
+/** The commands in a control file, one per line; unknown words are dropped. */
+export function parseControl(text: string): ControlCommand[] {
+  const out: ControlCommand[] = []
+  for (const line of text.split('\n')) {
+    const word = line.trim().toLowerCase()
+    if (CONTROL_COMMANDS.includes(word)) out.push(word as ControlCommand)
+  }
+  return out.slice(0, 20)
+}
+
+// ---- the AskUserQuestion strip's row budget -----------------------------------
+//
+// The engine skips a tree for AskUserQuestion of more than 12 rows (terminal,
+// counted at 40 columns, its own node inside). It fired live even for a 1-question
+// dialog with 4 options, and in the test kit each extra Button (and the origin line)
+// tipped it: a Button is counted as a row of its own, whatever Box holds it. So the
+// strip is held to a HARD budget, whatever the dialog: one status line plus at most
+// five single-glyph icon buttons (28 columns, flush) on one Box row, nothing optional. The origin
+// button and replay live in the pane. Pessimistic rows = 1 + buttons <= 6, layout
+// rows = 2; the node gets the other 6.
+
+export const DIALOG_ROW_BUDGET = 12
+export const DIALOG_COLS = 40
+export const STRIP_MAX_ROWS = 6
+export const BUTTON_PAD = 4
+export const STATUS_CHARS = 30
+
+export type StripButton = { key: string; label: string; action: ControlCommand }
+export type StripPlan = { status: string; rows: StripButton[][] }
+
+export const cut = (t: string, n: number): string => (t.length > n ? `${t.slice(0, n - 1)}\u2026` : t)
+
+/** Terminal columns a label takes: emoji and the media glyphs (U+23E9..23FA, U+1F000+) are 2 wide. */
+export function cellWidth(text: string): number {
+  let w = 0
+  for (const ch of text) {
+    const cp = ch.codePointAt(0) as number
+    w += cp >= 0x1f000 || (cp >= 0x23e9 && cp <= 0x23fa) ? 2 : 1
+  }
+  return w
+}
+
+/**
+ * Columns a button row takes (flush: gap 0). The strip's `[ label ]` Buttons carry
+ * BUTTON_PAD (4) columns of chrome each; the pane's card Buttons carry CARD_PAD (1).
+ */
+export const rowWidth = (row: readonly { label: string }[], pad = BUTTON_PAD): number =>
+  row.reduce((w, b) => w + cellWidth(b.label) + pad, 0)
+
+// ---- the pane's control row ------------------------------------------------------
+//
+// A Button draws `[ label ]` (4 columns of chrome); `plain` draws `k: label` (3, and
+// shows the hotkey). A Button holding a Box among its children is a "card": the
+// terminal draws no brackets and keeps ONE column at its left (where the focus or
+// pointer draws a bar). The pane's controls are cards, so the row is 29 columns of
+// glyphs-and-chrome plus the rate and gaps: one line well under 60 columns.
+
+export const CARD_PAD = 1
+export const CONTROL_GAP = 1
+/** The row must fit this many columns (a pane is ~60-80 wide); the rate sits between slower and faster. */
+export const CONTROL_MAX_COLUMNS = 60
+/** Every control of the pane, in order: key, hotkey, glyph (the origin one only for questions). */
+export const CONTROLS: readonly { key: string; hotkey: string; label: string }[] = [
+  { key: 'older', hotkey: '[', label: '\u23ee' },
+  { key: 'newer', hotkey: ']', label: '\u23ed' },
+  { key: 'prev', hotkey: 'p', label: '\u25c0' },
+  { key: 'next', hotkey: 'n', label: '\u25b6' },
+  { key: 'toggle', hotkey: 's', label: '\u23ef' },
+  { key: 'replay', hotkey: 'r', label: '\u{1f501}' },
+  { key: 'slower', hotkey: '-', label: '\u{1f53d}' },
+  { key: 'faster', hotkey: '=', label: '\u{1f53c}' },
+  { key: 'origin', hotkey: 'o', label: '\u{1f4cd}' },
+  { key: 'close', hotkey: 'q', label: '\u2716' },
+  { key: 'help', hotkey: '?', label: '?' },
+]
+
+/** Columns of the pane's control row with every control present: cards, the rate, the gaps. */
+export function controlsWidth(speed: number): number {
+  const items = CONTROLS.length + 1 // the rate text
+  return rowWidth(CONTROLS, CARD_PAD) + cellWidth(formatRate(speed)) + (items - 1) * CONTROL_GAP
+}
+
+/** Markdown as plain text: markers stripped, links reduced to their text, fences unwrapped. */
+export function plainText(md: string): string {
+  return md
+    .replace(/```[^\n]*\n?/g, '')
+    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/^ {0,3}#{1,6}[ \t]+/gm, '')
+    .replace(/^ {0,3}>[ \t]?/gm, '')
+    .replace(/^([ \t]*)[*+-][ \t]+/gm, '$1- ')
+    .replace(/(\*\*|__)(.+?)\1/g, '$2')
+    .replace(/(^|[^\w*])\*([^*\n]+)\*(?![\w*])/g, '$1$2')
+    .replace(/(^|[^\w])_([^_\n]+)_(?![\w])/g, '$1$2')
+    .replace(/~~(.+?)~~/g, '$1')
+    .replace(/`([^`\n]*)`/g, '$1')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim()
+}
+
+/** "First asked (row 40, 3 check-ins ago):" */
+export const originLabel = (firstRow: number, checkIns: number): string =>
+  `First asked (row ${firstRow}, ${checkIns <= 0 ? 'since your last prompt' : `${plural(checkIns, 'check-in')} ago`}):`
+
+/** Rows the plan occupies, counted the pessimistic way: every Button is a row, Text wraps at 40. */
+export function planRows(plan: StripPlan): number {
+  const text = Math.max(1, Math.ceil(plan.status.length / DIALOG_COLS))
+  return text + plan.rows.reduce((n, r) => n + r.length, 0)
+}
+
+/** Rows the plan occupies when a Box row of buttons is one row (it must also fit 40 columns). */
+export function planLayoutRows(plan: StripPlan): number {
+  const text = Math.max(1, Math.ceil(plan.status.length / DIALOG_COLS))
+  return text + plan.rows.reduce((n, r) => n + Math.max(1, Math.ceil(rowWidth(r) / DIALOG_COLS)), 0)
+}
+
+export type StripInput = {
+  phase: string
+  index: number
+  count: number
+  speed: number
+  title: string
+  isQuestion: boolean
+  hasOrigin: boolean
+  age: string
+}
+
+/** The strip as data: one truncated status line (it carries the rate) and one button row. */
+export function stripPlan(i: StripInput): StripPlan {
+  const rate = formatRate(i.speed)
+  const pos = `${i.index + 1}/${i.count}`
+  const status =
+    i.isQuestion && !i.hasOrigin
+      ? `${pos} ${rate}: ${i.age}`
+      : `${i.phase} ${pos} ${rate}: ${i.title}`
+  return {
+    status: cut(status.replace(/\s+/g, ' '), STATUS_CHARS),
+    rows: [
+      [
+        { key: 'strip-prev', label: '\u25c0', action: 'prev' },
+        { key: 'strip-next', label: '\u25b6', action: 'next' },
+        { key: 'strip-toggle', label: '\u23ef', action: 'toggle' },
+        { key: 'strip-slower', label: '\u{1f53d}', action: 'slower' },
+        { key: 'strip-faster', label: '\u{1f53c}', action: 'faster' },
+      ],
+    ],
+  }
+}
+
+// ---- history of briefings ---------------------------------------------------------
+
+export const HISTORY_MAX = 10
+/** Excerpts are capped when a briefing is kept in $.store (the store is shared and capped at 4 MiB). */
+export const STORED_EXCERPT_CHARS = 600
+
+/**
+ * Adds `b` as the newest entry (history is oldest first, capped at HISTORY_MAX).
+ * A briefing with the newest entry's freshness key replaces it instead of adding a
+ * duplicate. `dropped` are the briefings that left the list (their clips go too).
+ */
+export function pushHistory(list: readonly Briefing[], b: Briefing): { list: Briefing[]; dropped: Briefing[] } {
+  const last = list[list.length - 1]
+  const kept = last !== undefined && last.key === b.key ? list.slice(0, -1) : [...list]
+  const dropped: Briefing[] = last !== undefined && last.key === b.key && last.id !== b.id ? [last] : []
+  kept.push(b)
+  const over = Math.max(0, kept.length - HISTORY_MAX)
+  return { list: kept.slice(over), dropped: [...dropped, ...kept.slice(0, over)] }
+}
+
+/** Compact form kept in the store: no audio ever, excerpts capped. */
+export const compactBriefing = (b: Briefing): Briefing => ({
+  ...b,
+  items: b.items.map(it => ({ ...it, excerpt: it.excerpt.slice(0, STORED_EXCERPT_CHARS) })),
+})
+
+/** A stored value read back as a history list (junk entries dropped, capped). */
+export function parseHistory(raw: unknown): Briefing[] {
+  if (!Array.isArray(raw)) return []
+  const out = (raw as unknown[]).filter((v): v is Briefing => {
+    if (typeof v !== 'object' || v === null) return false
+    const b = v as Partial<Briefing>
+    return typeof b.id === 'string' && typeof b.key === 'string' && Array.isArray(b.items)
+  })
+  return out.slice(-HISTORY_MAX)
+}
+
+/** Files in the clips dir that belong to any of the briefing ids (base and x<rate> variants). */
+export function clipsToPrune(names: readonly string[], ids: readonly string[]): string[] {
+  return names.filter(n => ids.some(id => id !== '' && n.startsWith(`${id}-`) && n.endsWith('.wav')))
+}
+
+/** `[` older / `]` newer: the viewed index after a step, held inside 0..count-1. */
+export const stepView = (viewed: number, count: number, dir: 'older' | 'newer'): number =>
+  Math.max(0, Math.min(count - 1, viewed + (dir === 'older' ? -1 : 1)))
+
+/** Local HH:MM of an epoch-millisecond time. */
+export function formatClock(ms: number): string {
+  const d = new Date(ms)
+  const two = (n: number): string => String(n).padStart(2, '0')
+  return `${two(d.getHours())}:${two(d.getMinutes())}`
+}
+
+export type HeaderInput = { viewed: number; count: number; createdAt: number; index: number; items: number; speed: number }
+
+/** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼). */
+export const headerText = (h: HeaderInput): string =>
+  `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 item ${h.index + 1}/${h.items}`
+
+/** The help panel, one string per line (kept short: the pane is narrow). */
+export const HELP_LINES: readonly string[] = [
+  '[ \u23ee older briefing   ] \u23ed newer briefing',
+  'p \u25c0 previous item     n \u25b6 next item',
+  's \u23ef play / pause      r \u{1f501} replay item',
+  '- \u{1f53d} slower (stops at 1\u00d7)',
+  '= \u{1f53c} faster (2\u00d7 wraps to 1\u00d7)',
+  'o \u{1f4cd} scroll to where it was raised',
+  'q \u2716 close (Esc closes too)     ? this help',
+  'Above a question dialog the strip is click-only.',
+  '/reentry or ctrl+x b starts a briefing.',
+]

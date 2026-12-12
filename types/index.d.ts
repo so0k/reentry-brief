@@ -1,0 +1,100 @@
+export type ItemKind = 'headline' | 'question' | 'updates'
+
+export type Item = {
+  kind: ItemKind
+  title: string
+  /** What is spoken. */
+  script: string
+  /** The original first statement, so the expansion can be verified. */
+  excerpt: string
+  /** Digest row the item was first stated in (0 when not applicable). */
+  firstRow: number
+  /** Questions: human prompts since firstRow that did not resolve it. */
+  checkInsWaiting: number
+  /** Questions: matches a currently open AskUserQuestion dialog. */
+  isInDialog: boolean
+  /** Uuid of the transcript row of firstRow ('' when unknown). */
+  originUuid: string
+  /** Normalised start of that row's text, to match it to an on-screen message. */
+  originPrint: string
+}
+
+export type Briefing = {
+  id: string
+  /** Epoch milliseconds the briefing was computed (the header shows it as local HH:MM). */
+  createdAt: number
+  /** Freshness key: uuid of the last assistant entry it covers. */
+  key: string
+  /** tool_use_id of the AskUserQuestion dialog the briefing covers ('' when none). */
+  dialogId: string
+  headline: string
+  items: Item[]
+  questionCount: number
+  hasUpdates: boolean
+  isFallback: boolean
+}
+
+export type Phase =
+  | 'idle'
+  | 'summarizing'
+  | 'ready'
+  | 'synthesizing'
+  | 'playing'
+  | 'paused'
+  | 'error'
+
+export type Status = {
+  phase: Phase
+  /** Index of the current item in the briefing. */
+  index: number
+  /** Playback rate: one of the presets 1, 1.25, 1.5, 1.75, 2. */
+  speed: number
+  message: string
+  /** Base-clip seconds into the current item where a pause stopped it (0 otherwise). */
+  position: number
+}
+
+export type DialogQuestion = {
+  header: string
+  question: string
+  options: string[]
+}
+
+/** The AskUserQuestion dialog that is open right now. */
+export type Dialog = {
+  toolUseId: string
+  questions: DialogQuestion[]
+}
+
+/**
+ * Which briefing of the history the pane views. The history itself (up to 10
+ * briefings, oldest first) lives in `history` and in $.store under
+ * `history:<session id>`; `briefing` mirrors the viewed entry.
+ */
+export type View = {
+  /** Index into `history` of the viewed briefing. */
+  viewed: number
+  /** Length of `history`. */
+  count: number
+  /** dialogId of the newest briefing (the strip refreshes when a dialog differs). */
+  newestDialogId: string
+  /** The pane shows the help panel instead of the briefing body. */
+  isHelp: boolean
+}
+
+/** An unheard briefing the band offers. */
+export type Pending = { key: string; questions: number; hasUpdates: boolean }
+
+declare module 'claude-code' {
+  interface PluginState {
+    'reentry-brief': {
+      /** The viewed briefing (a mirror of history[view.viewed]). */
+      briefing: Shaped<Briefing | null>
+      history: Shaped<Briefing[]>
+      view: Shaped<View>
+      status: Shaped<Status>
+      pending: Shaped<Pending | null>
+      dialog: Shaped<Dialog | null>
+    }
+  }
+}
