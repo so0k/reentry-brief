@@ -82,7 +82,7 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 
 ## Usage
 
-- `/reentry` (or `ctrl+x b`): build and play the briefing now. `/reentry stop` stops it. `/reentry setup` checks the voice setup. (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
+- `/reentry` (or `ctrl+x v`): build and play the briefing now. `/reentry stop` stops it. `/reentry setup` checks the voice setup. (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
 - When you return (terminal focus regained, or rex focus polled as a fallback) after Claude did work, a band and toast offer the briefing; set `autoPlay` to play at once.
 - If the voice is not set up, the first `/reentry` toasts "Voice not set up: run /reentry setup" once and speaks with the macOS system voice meanwhile.
 - Questions are read in this order: questions on an open dialog first, then the oldest carried-over ones, then newer ones, then "what happened meanwhile".

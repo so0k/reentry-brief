@@ -454,7 +454,7 @@ async function offer($: Engine, briefing: Briefing, isDialog: boolean): Promise<
     push({ type: 'play' })
   } else {
     $.ui.toast(
-      `Re-entry briefing ready: ${briefing.questionCount} waiting on you. ctrl+x b to play.`,
+      `Re-entry briefing ready: ${briefing.questionCount} waiting on you. ctrl+x v to play.`,
     )
   }
 }

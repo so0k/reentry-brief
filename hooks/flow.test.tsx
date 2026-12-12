@@ -674,7 +674,7 @@ test('? toggles the help panel in the pane', async ($, on) => {
   expect(await hasText(ui, /click-only/)).toBe(false)
   await ui.press({ key: 'help' })
   await waitFor(() => hasText(ui, /click-only/))
-  expect(await hasText(ui, /ctrl\+x b/)).toBe(true)
+  expect(await hasText(ui, /ctrl\+x v/)).toBe(true)
   expect(await hasText(ui, /Seed headline 1/)).toBe(false)
   await ui.press({ key: 'help' })
   await waitFor(async () => !(await hasText(ui, /click-only/)))

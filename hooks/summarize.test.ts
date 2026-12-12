@@ -261,7 +261,7 @@ test('help lists every key with its icon, the presets, the click-only strip and 
   expect(help).toMatch(/stops at 1\u00d7/)
   expect(help).toMatch(/wraps to 1\u00d7/)
   expect(help).toMatch(/click-only/)
-  expect(help).toMatch(/\/reentry or ctrl\+x b/)
+  expect(help).toMatch(/\/reentry or ctrl\+x v/)
   expect(cellWidth('\u{1f53d}')).toBe(2)
   expect(cellWidth('\u25c0')).toBe(1)
 })

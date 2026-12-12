@@ -114,7 +114,7 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
-  on('ui.key', { component: 'Prompt', key: 'ctrl+x b' }, () => {
+  on('ui.key', { component: 'Prompt', key: 'ctrl+x v' }, () => {
     push({ type: 'play' })
     return {}
   })
@@ -128,7 +128,7 @@ export const register: Register = (on, options) => {
       <Box>
         <Text>
           Re-entry briefing: {pending.questions} waiting on you
-          {pending.hasUpdates ? ' plus updates' : ''} (ctrl+x b) {formatRate(st.speed)}{' '}
+          {pending.hasUpdates ? ' plus updates' : ''} (ctrl+x v) {formatRate(st.speed)}{' '}
         </Text>
         <Button key="band-play" label="Play" onPress={() => push({ type: 'play' })} />
         <Button key="band-dismiss" label="Dismiss" onPress={() => push({ type: 'dismiss' })} />

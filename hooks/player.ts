@@ -503,5 +503,5 @@ export const HELP_LINES: readonly string[] = [
   'o \u{1f4cd} scroll to where it was raised',
   'q \u2716 close (Esc closes too)     ? this help',
   'Above a question dialog the strip is click-only.',
-  '/reentry or ctrl+x b starts a briefing.',
+  '/reentry or ctrl+x v starts a briefing.',
 ]
