@@ -68,13 +68,16 @@ export function dialogSection(dialog: Dialog | null | undefined): string {
 
 const PREVIOUS_CAP = 4000
 
+/** The token a played or dismissed briefing is recorded under (`briefed:<session id>`, the band's pending key). */
+export const briefedToken = (b: { key: string; dialogId: string }): string => `${b.key}|${b.dialogId}`
+
 /**
  * The items of `b` the user took in. A briefing stored before `heard` existed counts
  * as wholly heard when it is the one the user last played (`legacyToken`).
  */
 export function heardItems(b: Briefing, legacyToken = ''): number[] {
   if (Array.isArray(b.heard)) return b.heard.filter(i => Number.isInteger(i) && i >= 0 && i < b.items.length)
-  return legacyToken !== '' && `${b.key}|${b.dialogId}` === legacyToken ? b.items.map((_, i) => i) : []
+  return legacyToken !== '' && briefedToken(b) === legacyToken ? b.items.map((_, i) => i) : []
 }
 
 /**

@@ -27,7 +27,24 @@ import {
 import type { Options } from './controller'
 import { noteSeen, resetSeen } from './origin'
 import { setupReport } from './setup'
-import { CONTROLS, CONTROL_GAP, HELP_LINES, ageText, formatRate, headerText, narrowTables, originLabel, plainText, stripPlan } from './player'
+import {
+  CONTROLS,
+  CONTROL_GAP,
+  HELP_LINES,
+  ageText,
+  formatRate,
+  hasOrigin,
+  hasReadableText,
+  headerText,
+  isActivePhase,
+  isQuestionItem,
+  isUnsupportedPlatform,
+  narrowTables,
+  originLabel,
+  paneHeader,
+  plainText,
+  stripPlan,
+} from './player'
 import { usageText } from './summarize'
 import type { Status, View } from '../types'
 
@@ -81,8 +98,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'reentry' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
     if (arg === 'setup') return { text: await setupReport($, currentOptions()) }
-    const platform = (await $.session.info()).platform
-    if (platform !== undefined && platform !== 'macos' && platform !== 'unknown') {
+    if (isUnsupportedPlatform((await $.session.info()).platform)) {
       return { text: 'The spoken briefing needs macOS: playback uses afplay. Nothing was started.' }
     }
     if (arg === 'stop') {
@@ -185,26 +201,23 @@ export const register: Register = (on, options) => {
       count: b.items.length,
       speed: st.speed,
       title: item.title,
-      isQuestion: item.kind === 'question',
-      hasOrigin: item.kind === 'question' && item.originPrint !== '',
+      isQuestion: isQuestionItem(item),
+      hasOrigin: hasOrigin(item),
       age: ageText(item.checkInsWaiting),
     })
     return (
       <Box flexDirection="column">
         <Text bold wrap="truncate">{plan.status}</Text>
         {plan.rows.map(row => (
-          // Same look as the pane's controls: bracket-free cards, the rate between 🔽 and 🔼.
+          // Same look as the pane's controls: bracket-free cards (the rate is on the status line).
           <Box gap={CONTROL_GAP} alignItems="center">
-            {row.flatMap(btn => {
-              const card = (
-                <Button key={btn.key} label={btn.label} onPress={() => push({ type: btn.action })}>
-                  <Box>
-                    <Text>{btn.label}</Text>
-                  </Box>
-                </Button>
-              )
-              return [card]
-            })}
+            {row.map(btn => (
+              <Button key={btn.key} label={btn.label} onPress={() => push({ type: btn.action })}>
+                <Box>
+                  <Text>{btn.label}</Text>
+                </Box>
+              </Button>
+            ))}
           </Box>
         ))}
         {node}
@@ -230,28 +243,17 @@ export const register: Register = (on, options) => {
     const item = b.items[st.index]
     // Read in the pane counts as heard after a dwell (help covers the briefing: nothing counts).
     noteViewing(view.isHelp || item === undefined ? '' : b.id, st.index)
-    const isPlaying = st.phase === 'playing' || st.phase === 'synthesizing'
-    const header = headerText({
-      viewed: view.viewed,
-      count: Math.max(view.count, view.viewed + 1),
-      createdAt: b.createdAt ?? 0,
-      index: st.index,
-      items: b.items.length,
-      speed: st.speed,
-      reading: st.reading,
-      readingWhat: st.readingWhat,
-    })
+    const isPlaying = isActivePhase(st.phase)
+    const header = headerText(paneHeader(view, b, st))
     // The controls are cards (a Button holding a Box draws no brackets and keeps one
-    // column at its left), so the whole row, rate included, is ~48 columns: one
-    // centered line down to a ~50 column pane (controlsWidth in player.ts). Hotkeys
-    // are not drawn on a card; the help panel (?) names every glyph and key.
-    const hasOrigin = item !== undefined && item.kind === 'question' && item.originPrint !== ''
+    // column at its left), so the whole row, rate included, is 52 columns at 1.5×
+    // (50 to 53 by rate; controlsWidth in player.ts): one centered line in a pane that
+    // wide. Hotkeys are not drawn on a card; the help panel (?) names every glyph and key.
     // The origin: the full first statement, read from the transcript on demand (cached),
     // else the stored excerpt with its markdown stripped. Whatever is shown here is what
     // `t` reads aloud, so the button needs only that text (not an originPrint, unlike 📍).
-    const isQuestion = item !== undefined && item.kind === 'question'
-    const fullOrigin = isQuestion ? await originText($, item.originUuid) : ''
-    const hasText = isQuestion && (fullOrigin !== '' || item.excerpt !== '')
+    const fullOrigin = isQuestionItem(item) ? await originText($, item.originUuid) : ''
+    const hasText = hasReadableText(item, fullOrigin)
     const card = (key: string, glyph: string, press: () => unknown, o: { dim?: boolean; bold?: boolean; color?: string } = {}) => {
       const def = CONTROLS.find(c => c.key === key)
       return (
@@ -273,7 +275,7 @@ export const register: Register = (on, options) => {
         {card('slower', '\u{1f53d}', () => push({ type: 'slower' }))}
         <Text bold>{` ${formatRate(st.speed)}`}</Text>
         {card('faster', '\u{1f53c}', () => push({ type: 'faster' }))}
-        {hasOrigin && card('origin', '\u{1f4cd}', () => scrollToOrigin($, item.originUuid, item.originPrint))}
+        {hasOrigin(item) && card('origin', '\u{1f4cd}', () => scrollToOrigin($, item.originUuid, item.originPrint))}
         {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading && st.readingWhat !== 'answer' ? { bold: true, color: 'cyan' } : {})}
         {card('ask', '\u{1f4ac}', () => push({ type: 'ask-dialog' }), st.asking ? { bold: true, color: 'cyan' } : {})}
         {card('close', '\u2716', () => push({ type: 'close' }))}
@@ -312,43 +314,44 @@ export const register: Register = (on, options) => {
           )}
         </Box>
       )
+    const body = view.isHelp ? (
+      <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
+        <Text bold>Help (press ? again to close)</Text>
+        {HELP_LINES.map(line => (
+          <Text wrap="wrap">{line}</Text>
+        ))}
+      </Box>
+    ) : (
+      <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
+        <Text bold>{b.headline || 'Re-entry briefing'}</Text>
+        <Text dimColor>
+          {st.phase}
+          {b.isFallback ? ' - summary unavailable' : ''}
+          {b.usage !== undefined ? ` \u00b7 briefer ${usageText(b.usage)}` : ''}
+        </Text>
+        {b.items.map((it, i) => (
+          <Text bold={i === st.index} dimColor={i !== st.index}>
+            {i === st.index ? '> ' : '  '}
+            {it.title}
+          </Text>
+        ))}
+        {isQuestionItem(item) && (
+          <Text color="yellow">
+            {`${ageText(item.checkInsWaiting)}${item.isInDialog ? ' - on screen now' : ''}`}
+          </Text>
+        )}
+        {item !== undefined && <Text wrap="wrap">{item.script}</Text>}
+        {originNode}
+        {qaNode}
+        {st.message !== '' && <Text color="red">{st.message}</Text>}
+      </Box>
+    )
     // The body is the one overflowY="scroll" Box: in a Pane what is stacked above and
     // below it stays put, so the header and the controls are pinned at the bottom,
     // right above the prompt, and only the body scrolls.
     return (
       <Box flexDirection="column" flexGrow={1}>
-        {view.isHelp ? (
-          <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
-            <Text bold>Help (press ? again to close)</Text>
-            {HELP_LINES.map(line => (
-              <Text wrap="wrap">{line}</Text>
-            ))}
-          </Box>
-        ) : (
-          <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
-            <Text bold>{b.headline || 'Re-entry briefing'}</Text>
-            <Text dimColor>
-              {st.phase}
-              {b.isFallback ? ' - summary unavailable' : ''}
-              {b.usage !== undefined ? ` \u00b7 briefer ${usageText(b.usage)}` : ''}
-            </Text>
-            {b.items.map((it, i) => (
-              <Text bold={i === st.index} dimColor={i !== st.index}>
-                {i === st.index ? '> ' : '  '}
-                {it.title}
-              </Text>
-            ))}
-            {item !== undefined && item.kind === 'question' && (
-              <Text color="yellow">
-                {`${ageText(item.checkInsWaiting)}${item.isInDialog ? ' - on screen now' : ''}`}
-              </Text>
-            )}
-            {item !== undefined && <Text wrap="wrap">{item.script}</Text>}
-            {originNode}
-            {qaNode}
-            {st.message !== '' && <Text color="red">{st.message}</Text>}
-          </Box>
-        )}
+        {body}
         <Box key="controls" flexDirection="column">
           <Box justifyContent="center"><Text bold wrap="truncate">{header}</Text></Box>
           {controls}

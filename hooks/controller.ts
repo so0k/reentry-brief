@@ -11,6 +11,9 @@ import {
   HEARD_DWELL_MS,
   addHeard,
   encodeArgv,
+  isActivePhase,
+  isUnsupportedPlatform,
+  newestAnswer,
   mimeOf,
   MIN_TAIL_S,
   baseClipPath,
@@ -46,13 +49,14 @@ import {
 import { findRequestId } from './origin'
 import { resolveFfmpeg, resolveModels, resolvePython } from './resolve'
 import type { Ffmpeg, Models, Python } from './resolve'
-import { QA_MAX, askBriefer, pickPrevious, summarize } from './summarize'
+import { QA_MAX, askBriefer, briefedToken, pickPrevious, summarize } from './summarize'
 import { loadRows } from './transcript'
 
 type Engine = EngineInterface
 
-export const PLUGIN = 'reentry-brief'
 export const PANE = 'reentry'
+/** How the briefing pane opens. */
+const PANE_OPTIONS = { id: PANE, title: 'Re-entry briefing', focus: true, closeOnEscape: true } as const
 
 export const briefingA = atom({ plugin: 'reentry-brief', key: 'briefing' } as const, null, {
   shape: 'briefing-3',
@@ -112,17 +116,47 @@ export type Action =
   | { type: 'listen' } // `l`: read the newest answer of the viewed briefing aloud
   | { type: 'viewed'; id: string; index: number } // the pane shows this item now (heard after a dwell)
 
-// Module state; `configure` resets it each time the module registers.
+// ---- module state -------------------------------------------------------------------
+// `configure` resets it each time the module registers (see there for what it leaves alone).
+
+// The driver: options, the action queue and its wake-up, whether this load drives at all.
 let opts: Options = DEFAULTS
 let queue: Action[] = []
 let wake: (() => void) | null = null
 let isDriving = false
-let briefGen = 0
-let playGen = 0
-let playAbort: AbortController | null = null
+/** Playback needs macOS (afplay); set at session start, true elsewhere. */
+let isUnsupported = false
+
+// Focus and the session: away, blurred, Claude busy or waiting, the open dialog.
 let isBlurred = false
 let wasAway = false
 let isBusy = false
+let isWaiting = false
+let dialogNow: Dialog | null = null
+/** The dialog id the strip last asked a recompute for (one per dialog). */
+let refreshFor = ''
+
+// Briefing and compute: the compute under way, what was played or offered, what the pane shows.
+let briefGen = 0
+let computing: Promise<{ briefing: Briefing; isActive: boolean } | null> | null = null
+let computingFor = ''
+let lastBriefedKey = ''
+let pendingKey = ''
+/** `${briefing id}#${item}` the pane shows now ('' when closed or on help). */
+let viewingKey = ''
+
+// Playback: the play generation and its abort, the rate, the clip now playing, clips being made.
+let playGen = 0
+let playAbort: AbortController | null = null
+let speed = 1.5
+/** The clip now playing: the base-clip offset it started at, its rate, and when (ms; null until audio starts). */
+let cur: { index: number; offset: number; rate: number; startedAt: number | null } | null = null
+/** A clip request that was dropped because nobody needed it any more (not a failure). */
+const SUPERSEDED = 'superseded' as const
+type Clip = string | null | typeof SUPERSEDED
+let inflight = new Map<string, Promise<Clip>>()
+
+// The reading claim (`t`, `l`).
 /**
  * The original message being read aloud (`t`): a claim made synchronously when `t` is
  * handled (handlers overlap), so a second `t` or an `n` sees it before the status atom
@@ -130,76 +164,81 @@ let isBusy = false
  */
 type ReadClaim = { item: number; answerAt?: number }
 let reading: ReadClaim | null = null
-let hasToastedFallback = false
-/** Playback needs macOS (afplay); set at session start, true elsewhere. */
-let isUnsupported = false
+
+// The toolchain and the Kokoro server (tts/kokoro_server.py).
+type Toolchain = { python: Python; ffmpeg: Ffmpeg; models: Models }
 let toolchain: Promise<Toolchain> | null = null
-let speed = 1.5
-let hasToastedStretch = false
-let hasToastedTail = false
-/** The clip now playing: the base-clip offset it started at, its rate, and when (ms; null until audio starts). */
-let cur: { index: number; offset: number; rate: number; startedAt: number | null } | null = null
+type Server = {
+  token: Child
+  isAlive: boolean
+  buf: string
+  pending: Map<string, (reply: { out?: string; error?: string }) => void>
+}
 let server: Server | null = null
 let serverStarting: Promise<Server | null> | null = null
 let serverFailures = 0
 let serverChain: Promise<unknown> = Promise.resolve()
 let reqSeq = 0
-let isWaiting = false
-let dialogNow: Dialog | null = null
-let lastBriefedKey = ''
-let inflight = new Map<string, Promise<Clip>>()
-let computing: Promise<{ briefing: Briefing; isActive: boolean } | null> | null = null
-let computingFor = ''
-let pendingKey = ''
-let refreshFor = ''
+
+// Toasts said once per load (tail: once per module lifetime, see configure).
+let hasToastedFallback = false
+let hasToastedStretch = false
+let hasToastedTail = false
 let hasToastedEncode = false
-/** `${briefing id}#${item}` the pane shows now ('' when closed or on help). */
-let viewingKey = ''
+
+// Ask the briefer.
 /** What the ask field holds (drawn back as its value, so a redraw keeps the typing). */
 let askDraft = ''
 /** Our own $.ui.ask dialog is open: it is not one of Claude's questions to brief. */
 let isOwnAsk = false
 
 export function configure(raw: Partial<Options>): Options {
+  // driver
   opts = { ...DEFAULTS, ...raw }
   queue = []
   wake = null
   isDriving = false
-  briefGen = 0
-  playGen = 0
-  playAbort = null
+  isUnsupported = false
+  // focus and session
   isBlurred = false
   wasAway = false
   isBusy = false
+  isWaiting = false
+  dialogNow = null
+  refreshFor = ''
+  // briefing and compute
+  briefGen = 0
+  computing = null
+  computingFor = ''
+  lastBriefedKey = ''
+  pendingKey = ''
+  viewingKey = ''
+  // playback
+  playGen = 0
+  playAbort = null
+  speed = nearestPreset(Number(opts.speed))
+  inflight = new Map()
+  // reading claim
   reading = null
-  hasToastedFallback = false
-  isUnsupported = false
+  // toolchain and server: the old server (if any) is ended by the reload itself; a fresh one starts lazily.
   toolchain = null
-  hasToastedStretch = false
-  // The old server (if any) is ended by the reload itself; a fresh one starts lazily.
   server = null
   serverStarting = null
   serverFailures = 0
   serverChain = Promise.resolve()
-  speed = nearestPreset(Number(opts.speed))
-  lastBriefedKey = ''
-  inflight = new Map()
-  computing = null
-  computingFor = ''
-  isWaiting = false
-  dialogNow = null
-  pendingKey = ''
-  refreshFor = ''
+  // toasts
+  hasToastedFallback = false
+  hasToastedStretch = false
   hasToastedEncode = false
-  viewingKey = ''
+  // ask
   askDraft = ''
   isOwnAsk = false
+  // Deliberately left as they are across a re-register (current behaviour): hasToastedTail,
+  // cur, reqSeq, and takeSeq (the control file's claim counter, declared with startControl).
   return opts
 }
 
 export const currentOptions = (): Options => opts
-
-type Toolchain = { python: Python; ffmpeg: Ffmpeg; models: Models }
 
 /** Interpreter, ffmpeg and model folder, resolved once per load (a setup done later needs a reload). */
 function tools($: Engine): Promise<Toolchain> {
@@ -232,10 +271,6 @@ export function push(a: Action): void {
   if (w) w()
 }
 
-export function setBusy(value: boolean): void {
-  isBusy = value
-}
-
 export function noteSessionState(status: string): void {
   isBusy = status === 'busy'
   isWaiting = status === 'waiting'
@@ -260,8 +295,6 @@ export function onFocus(isFocused: boolean): void {
     push({ type: 'compute', isOffer: true, isDialog: dialogNow !== null && isWaiting })
   }
 }
-
-export const isBlurredNow = (): boolean => isBlurred
 
 const asText = (v: unknown): string => (typeof v === 'string' ? v : '')
 
@@ -338,8 +371,6 @@ export function noteClosed(id: string): void {
 function setStatus($: Engine, patch: Partial<Status>): Promise<Status> {
   return update($, statusA, s => ({ ...s, speed, ...patch }))
 }
-
-const tokenOf = (b: { key: string; dialogId: string }): string => `${b.key}|${b.dialogId}`
 
 async function markBriefed($: Engine, key: string): Promise<void> {
   lastBriefedKey = key
@@ -463,9 +494,7 @@ async function viewNewest($: Engine): Promise<void> {
   const list = await read($, historyA)
   const view = await read($, viewA)
   if (list.length > 0 && view.viewed !== list.length - 1) {
-    stopPlayback()
-    reading = null
-    await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
+    await readyAtStart($)
     await showViewed($, list, list.length - 1)
   }
 }
@@ -539,7 +568,7 @@ async function computeOnce(
 }
 
 async function offer($: Engine, briefing: Briefing, isDialog: boolean): Promise<void> {
-  const token = tokenOf(briefing)
+  const token = briefedToken(briefing)
   if (token === lastBriefedKey || token === pendingKey) return
   pendingKey = token
   await update($, pendingA, () => ({
@@ -566,13 +595,6 @@ async function clipDir($: Engine): Promise<string> {
 // ---- the persistent Kokoro server (tts/kokoro_server.py) ------------------------
 // One child held open with $.process.open: JSON request lines go in with
 // $.process.send, one JSON reply line per request comes out of $.process.read.
-
-type Server = {
-  token: Child
-  isAlive: boolean
-  buf: string
-  pending: Map<string, (reply: { out?: string; error?: string }) => void>
-}
 
 function failPending(s: Server, error: string): void {
   const waiting = [...s.pending.values()]
@@ -691,10 +713,6 @@ async function exists($: Engine, path: string): Promise<boolean> {
   }
 }
 
-/** A clip request that was dropped because nobody needed it any more (not a failure). */
-const SUPERSEDED = 'superseded' as const
-type Clip = string | null | typeof SUPERSEDED
-
 /** Kokoro's 1x clip of item `i`: the server first, the one-shot synth.py as fallback. */
 async function synthesizeBase($: Engine, b: Briefing, i: number, isWanted: () => boolean): Promise<Clip> {
   const item = b.items[i]
@@ -720,15 +738,20 @@ async function synthesizeBase($: Engine, b: Briefing, i: number, isWanted: () =>
   return encodeBase($, wav, out)
 }
 
+/** Runs one ffmpeg argv (it writes a `.part` file); throws with ffmpeg's stderr when it fails. */
+async function runFfmpeg($: Engine, argv: string[]): Promise<void> {
+  const done = await $.process.run(argv, {
+    env: await $.process.hookEnv(),
+    timeoutMs: 60000,
+  })
+  if (done.exitCode !== 0) throw new Error(done.stderr)
+}
+
 /** Kokoro's WAV as Opus `.m4a` (the WAV is then deleted); the WAV itself when ffmpeg cannot. */
 async function encodeBase($: Engine, wav: string, out: string): Promise<string> {
   const part = `${out}.part`
   try {
-    const done = await $.process.run(encodeArgv((await tools($)).ffmpeg.path, wav, part), {
-      env: await $.process.hookEnv(),
-      timeoutMs: 60000,
-    })
-    if (done.exitCode !== 0) throw new Error(done.stderr)
+    await runFfmpeg($, encodeArgv((await tools($)).ffmpeg.path, wav, part))
     await $.fs.rename(part, out)
     await $.fs.remove(wav).catch(() => undefined)
     return out
@@ -753,11 +776,7 @@ async function stretchClip($: Engine, b: Briefing, i: number, base: string, rate
   const part = `${out}.part`
   try {
     const ffmpeg = (await tools($)).ffmpeg.path
-    const done = await $.process.run(stretchArgv(ffmpeg, base, rate, part, ext), {
-      env: await $.process.hookEnv(),
-      timeoutMs: 60000,
-    })
-    if (done.exitCode !== 0) throw new Error(done.stderr)
+    await runFfmpeg($, stretchArgv(ffmpeg, base, rate, part, ext))
     await $.fs.rename(part, out)
     return out
   } catch {
@@ -774,37 +793,37 @@ async function stretchClip($: Engine, b: Briefing, i: number, base: string, rate
  * The file to play for item `i` at `rate` (the base clip for 1x, or when the stretch
  * failed); null when Kokoro failed or the work was superseded. Shared by key.
  */
-function ensureClip($: Engine, b: Briefing, i: number, rate: number, gen: number): Promise<Clip> {
-  const key = `${b.id}:${i}:${rate}`
+/**
+ * Work under way for `key` is shared: a second ask while it runs gets the same promise.
+ * Only work under way is shared. The file on disk is the cache: the next ask looks
+ * there, so a clip deleted since (by age) or one that failed is rendered again.
+ */
+function shareInflight(key: string, start: () => Promise<Clip>): Promise<Clip> {
   const have = inflight.get(key)
   if (have !== undefined) return have
-  const isWanted = (): boolean => gen === playGen
-  const p = (async (): Promise<Clip> => {
-    const base = await ensureBase($, b, i, isWanted)
-    if (base === null || base === SUPERSEDED) return base
-    if (rate === 1) return base
-    if (!isWanted()) return SUPERSEDED
-    return stretchClip($, b, i, base, rate)
-  })().catch((): Clip => null)
+  const p = start()
   inflight.set(key, p)
   void p.then(() => {
-    // Only work under way is shared. The file on disk is the cache: the next ask looks
-    // there, so a clip deleted since (by age) or one that failed is rendered again.
     if (inflight.get(key) === p) inflight.delete(key)
   })
   return p
 }
 
+function ensureClip($: Engine, b: Briefing, i: number, rate: number, gen: number): Promise<Clip> {
+  const isWanted = (): boolean => gen === playGen
+  return shareInflight(`${b.id}:${i}:${rate}`, () =>
+    (async (): Promise<Clip> => {
+      const base = await ensureBase($, b, i, isWanted)
+      if (base === null || base === SUPERSEDED) return base
+      if (rate === 1) return base
+      if (!isWanted()) return SUPERSEDED
+      return stretchClip($, b, i, base, rate)
+    })().catch((): Clip => null),
+  )
+}
+
 function ensureBase($: Engine, b: Briefing, i: number, isWanted: () => boolean): Promise<Clip> {
-  const key = `${b.id}:${i}:base`
-  const have = inflight.get(key)
-  if (have !== undefined) return have
-  const p = synthesizeBase($, b, i, isWanted).catch((): Clip => null)
-  inflight.set(key, p)
-  void p.then(() => {
-    if (inflight.get(key) === p) inflight.delete(key)
-  })
-  return p
+  return shareInflight(`${b.id}:${i}:base`, () => synthesizeBase($, b, i, isWanted).catch((): Clip => null))
 }
 
 async function clipBase64($: Engine, path: string): Promise<string | null> {
@@ -842,11 +861,7 @@ async function makeTail(
   const out = tailPath(dir, b.id, i)
   const part = `${out}.${gen}.part`
   try {
-    const done = await $.process.run(tailArgv((await tools($)).ffmpeg.path, base, start, rate, part), {
-      env: await $.process.hookEnv(),
-      timeoutMs: 60000,
-    })
-    if (done.exitCode !== 0) throw new Error(done.stderr)
+    await runFfmpeg($, tailArgv((await tools($)).ffmpeg.path, base, start, rate, part))
     if (gen !== playGen) {
       await $.fs.remove(part).catch(() => undefined)
       return SUPERSEDED
@@ -874,6 +889,15 @@ function stopPlayback(): void {
   playAbort = null
 }
 
+/** Ends what plays and starts a new play: its gen (stale once playGen moves on) and its abort. */
+function beginPlay(): { gen: number; abort: AbortController } {
+  stopPlayback()
+  const gen = playGen
+  const abort = new AbortController()
+  playAbort = abort
+  return { gen, abort }
+}
+
 /** A new briefing replaces the one whose message is being read: end the audio with the claim. */
 function endReading(): void {
   if (reading === null) return
@@ -884,14 +908,11 @@ function endReading(): void {
 /** Plays from item `from`; `offset` (base-clip seconds, already backtracked) starts the first item mid-way. */
 async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
   reading = null
-  stopPlayback()
-  const gen = playGen
-  const abort = new AbortController()
-  playAbort = abort
+  const { gen, abort } = beginPlay()
   const b = await read($, briefingA)
   if (b === null) return
-  await markBriefed($, tokenOf(b))
-  await playLoop($, b, gen, abort, from, offset, null)
+  await markBriefed($, briefedToken(b))
+  await playLoop($, { b, gen, abort, from, offset, readItem: null })
 }
 
 /** The text of a question's original message as the pane shows it: the transcript row, else the stored excerpt. */
@@ -917,22 +938,90 @@ async function claimText($: Engine, b: Briefing | null, claim: ReadClaim): Promi
  * overtook this one (q, another t, n) leaves nothing playing and nothing marked reading.
  */
 async function readFrom($: Engine, claim: ReadClaim, part: number, offset = 0): Promise<void> {
-  stopPlayback()
-  const gen = playGen
-  const abort = new AbortController()
-  playAbort = abort
+  const { gen, abort } = beginPlay()
   const b = await read($, briefingA)
   const parts = b?.items[claim.item] === undefined ? [] : speechParts(await claimText($, b, claim))
   if (gen !== playGen || reading !== claim) return
   if (b === null || parts.length === 0) {
-    reading = null
-    await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
+    await readyAfterReading($)
     return
   }
   const isAnswer = claim.answerAt !== undefined
   await setStatus($, { readingWhat: isAnswer ? 'answer' : 'origin' })
   const derived = readingBriefing(b, claim.item, parts, isAnswer ? `a${(claim.answerAt as number).toString(36)}` : undefined)
-  await playLoop($, derived, gen, abort, part, offset, claim.item)
+  await playLoop($, { b: derived, gen, abort, from: part, offset, readItem: claim.item })
+}
+
+/** One run of the play loop: the briefing (or the one derived to read a message), its gen and abort. */
+type PlayRun = {
+  b: Briefing
+  gen: number
+  abort: AbortController
+  /** First item to play, and base-clip seconds into it (already backtracked) for a resume. */
+  from: number
+  offset: number
+  /** Set when `b` is derived to read this item's message (see playLoop). */
+  readItem: number | null
+}
+
+/** What is played for one item: a clip or a tail as base64, or null for the system voice. */
+type ItemAudio = { base64: string | null; mime: string; playRate: number; playOffset: number }
+/** A newer play took over ('stop'), or almost nothing was left of the item ('skip'). */
+type AudioSignal = 'stop' | 'skip'
+
+/** A resume mid-item: the tail of the base clip from `startOff`; null when there is none (play the whole clip). */
+async function tailAudio($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal | null> {
+  let audio: ItemAudio | null = null
+  const base = await ensureBase($, b, i, () => gen === playGen)
+  if (gen !== playGen) return 'stop'
+  if (base !== null && base !== SUPERSEDED) {
+    const tail = await makeTail($, b, i, base, startOff, rate, gen)
+    if (gen !== playGen || tail === SUPERSEDED) return 'stop'
+    if (tail === TAIL_DONE) return 'skip'
+    // Tails are WAV.
+    if (tail !== null) audio = { base64: tail.base64, mime: 'audio/wav', playRate: rate, playOffset: startOff }
+  }
+  if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
+  return audio
+}
+
+/** The whole clip of item `i` at `rate` (the base clip when the stretch failed); base64 null when there is none. */
+async function clipAudio($: Engine, b: Briefing, i: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal> {
+  cur = { index: i, offset: 0, rate, startedAt: null }
+  // A shared request begun for an earlier play may have been dropped as superseded: ask again.
+  let path = await ensureClip($, b, i, rate, gen)
+  if (path === SUPERSEDED && gen === playGen) path = await ensureClip($, b, i, rate, gen)
+  if (gen !== playGen) return 'stop'
+  // Prefetch the next item: its base clip and its clip at the current rate.
+  if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
+  if (path === null || path === SUPERSEDED) return { base64: null, mime: 'audio/wav', playRate: rate, playOffset: 0 }
+  // A failed stretch plays the base clip: that is 1x whatever was asked.
+  const playRate = path.includes('-base-') ? 1 : rate
+  return { base64: await clipBase64($, path), mime: mimeOf(path), playRate, playOffset: 0 }
+}
+
+/** The audio for item `i`: a tail when resuming mid-item (`startOff` > 0), else the whole clip. */
+async function audioFor($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal> {
+  if (startOff > 0) {
+    const tail = await tailAudio($, b, i, startOff, rate, gen)
+    if (tail !== null) return tail
+  }
+  return clipAudio($, b, i, rate, gen)
+}
+
+/** Plays the clip, or speaks `script` with the system voice when there is none (a toast says why, once). */
+async function playOrSpeak($: Engine, audio: ItemAudio, script: string, signal: AbortSignal): Promise<void> {
+  if (audio.base64 !== null) {
+    await $.audio.play({ base64: audio.base64, mime: audio.mime }, { signal })
+    return
+  }
+  if (!hasToastedFallback) {
+    hasToastedFallback = true
+    const t = await tools($)
+    const isNotSetUp = !t.models.isPresent || t.python.source === 'path'
+    $.ui.toast(isNotSetUp ? 'Voice not set up: run /reentry setup' : 'Kokoro failed; using the system voice.')
+  }
+  await $.audio.speak(script, { signal })
 }
 
 /**
@@ -940,17 +1029,10 @@ async function readFrom($: Engine, claim: ReadClaim, part: number, offset = 0): 
  * derived to read that item's message: the status then keeps showing the item and says
  * which part is being read, and the loop ends at ready on the item (not on the next one).
  */
-async function playLoop(
-  $: Engine,
-  b: Briefing,
-  gen: number,
-  abort: AbortController,
-  from: number,
-  offset: number,
-  readItem: number | null,
-): Promise<void> {
-  let i = Math.max(0, Math.min(from, b.items.length - 1))
-  let off = offset
+async function playLoop($: Engine, run: PlayRun): Promise<void> {
+  const { b, gen, abort, readItem } = run
+  let i = Math.max(0, Math.min(run.from, b.items.length - 1))
+  let off = run.offset
   while (gen === playGen && i < b.items.length) {
     const item = b.items[i] as Briefing['items'][number]
     const shown = readItem ?? i
@@ -960,55 +1042,17 @@ async function playLoop(
     const startOff = off
     off = 0
     cur = { index: i, offset: startOff, rate, startedAt: null }
-    let base64: string | null = null
-    let mime = 'audio/wav' // tails are WAV
-    let playRate = rate
-    let playOffset = 0
-    if (startOff > 0) {
-      const base = await ensureBase($, b, i, () => gen === playGen)
-      if (gen !== playGen) return
-      if (base !== null && base !== SUPERSEDED) {
-        const tail = await makeTail($, b, i, base, startOff, rate, gen)
-        if (gen !== playGen || tail === SUPERSEDED) return
-        if (tail === TAIL_DONE) {
-          i++
-          continue
-        }
-        if (tail !== null) {
-          base64 = tail.base64
-          playOffset = startOff
-        }
-      }
-      if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
-    }
-    if (base64 === null) {
-      cur = { index: i, offset: 0, rate, startedAt: null }
-      // A shared request begun for an earlier play may have been dropped as superseded: ask again.
-      let path = await ensureClip($, b, i, rate, gen)
-      if (path === SUPERSEDED && gen === playGen) path = await ensureClip($, b, i, rate, gen)
-      if (gen !== playGen) return
-      // Prefetch the next item: its base clip and its clip at the current rate.
-      if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
-      // A failed stretch plays the base clip: that is 1x whatever was asked.
-      if (path !== null && path !== SUPERSEDED && path.includes('-base-')) playRate = 1
-      base64 = path !== null && path !== SUPERSEDED ? await clipBase64($, path) : null
-      if (path !== null && path !== SUPERSEDED) mime = mimeOf(path)
+    const audio = await audioFor($, b, i, startOff, rate, gen)
+    if (audio === 'stop') return
+    if (audio === 'skip') {
+      i++
+      continue
     }
     if (gen !== playGen) return
     await setStatus($, { phase: 'playing', index: shown, reading: part })
-    cur = { index: i, offset: playOffset, rate: playRate, startedAt: await $.clock.now() }
+    cur = { index: i, offset: audio.playOffset, rate: audio.playRate, startedAt: await $.clock.now() }
     try {
-      if (base64 !== null) {
-        await $.audio.play({ base64, mime }, { signal: abort.signal })
-      } else {
-        if (!hasToastedFallback) {
-          hasToastedFallback = true
-          const t = await tools($)
-          const isNotSetUp = !t.models.isPresent || t.python.source === 'path'
-          $.ui.toast(isNotSetUp ? 'Voice not set up: run /reentry setup' : 'Kokoro failed; using the system voice.')
-        }
-        await $.audio.speak(item.script, { signal: abort.signal })
-      }
+      await playOrSpeak($, audio, item.script, abort.signal)
     } catch (err) {
       if (readItem !== null) reading = null
       await setStatus($, { phase: 'error', message: `Playback failed: ${String(err)}`, reading: null })
@@ -1034,273 +1078,342 @@ async function playLoop(
 async function openPane($: Engine): Promise<void> {
   const open = await $.ui.panes()
   if (open.some(p => p.id === PANE)) return
-  await $.ui.open({ id: PANE, title: 'Re-entry briefing', focus: true, closeOnEscape: true })
+  await $.ui.open(PANE_OPTIONS)
 }
 
 // ---- actions --------------------------------------------------------------
+// `handle` reads the status and the briefing once, before the switch, and each case gets
+// those snapshots. Handlers overlap (the driver does not wait), so every synchronous
+// claim (`reading = claim`, `stopPlayback()`) stays where it is relative to the awaits.
+
+type ActionOf<T extends Action['type']> = Extract<Action, { type: T }>
 
 async function handle($: Engine, a: Action): Promise<void> {
   const st = await read($, statusA)
   const b = await read($, briefingA)
   switch (a.type) {
-    case 'compute': {
-      const got = await compute($, false)
-      if (got !== null && a.isOffer && (got.isActive || a.isDialog) && !isBlurred) {
-        await offer($, got.briefing, a.isDialog)
-      }
+    case 'compute':
+      await onCompute($, a)
       return
-    }
-    case 'brief': {
-      stopPlayback()
-      // A setup done since the last briefing counts from now on.
-      toolchain = null
-      serverFailures = 0
-      await openPane($)
-      const got = await compute($, true)
-      if (got !== null) {
-        await viewNewest($)
-        await playFrom($, 0)
-      }
+    case 'brief':
+      await onBrief($)
       return
-    }
-    case 'play': {
-      await openPane($)
-      // Cheap when the freshness key (and open dialog) still match the cached briefing.
-      const got = await compute($, false)
-      if (got !== null) {
-        await viewNewest($)
-        await playFrom($, 0)
-      }
+    case 'play':
+      await onPlay($)
       return
-    }
     case 'older':
-    case 'newer': {
-      const list = await read($, historyA)
-      const view = await read($, viewA)
-      const to = stepView(view.viewed, list.length, a.type)
-      if (to === view.viewed) return
-      // Another briefing: playback of this one ends; its clips stay on disk for later.
-      stopPlayback()
-      reading = null
-      await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
-      await showViewed($, list, to, view.isHelp)
+    case 'newer':
+      await onStepView($, a.type)
       return
-    }
     case 'help':
       await update($, viewA, v => ({ ...v, isHelp: !v.isHelp }))
       return
-    case 'read': {
-      if (reading !== null) {
-        // Reading (playing, paused, or the text still arriving): t again gives the briefing back at this item.
-        reading = null
-        stopPlayback()
-        await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
-        return
-      }
-      // Claim before the first await: a quick second t (or n) sees it, the atom is not written yet.
-      const claim: ReadClaim = { item: st.index }
-      reading = claim
-      // The snapshot above may predate another handler: take the item and briefing again.
-      claim.item = (await read($, statusA)).index
-      const now = await read($, briefingA)
-      const item = now?.items[claim.item]
-      if (item === undefined || item.kind !== 'question') {
-        if (reading === claim) reading = null
-        return
-      }
-      // Find out whether there is anything to read before stopping what plays now.
-      const parts = speechParts(await readableText($, item))
-      if (reading !== claim) return
-      if (parts.length === 0) {
-        reading = null
-        $.ui.toast('Nothing to read for this question.')
-        return
-      }
-      await readFrom($, claim, 0)
+    case 'read':
+      await onRead($, st)
       return
-    }
     case 'next':
-    case 'prev': {
-      if (b === null) return
-      const claim = reading
-      if (claim !== null) {
-        // Reading: n and p move by part. Decided inside the functional write, so a double tap
-        // moves twice and a tap after the end finds nothing to move.
-        let isEnd = false
-        const moved = await update($, statusA, (s): Status => {
-          const r = s.reading
-          if (r === null || r === undefined) return s // the text has not arrived yet: nothing to move
-          const part = a.type === 'next' ? r.part + 1 : Math.max(1, r.part - 1)
-          if (part > r.parts) {
-            isEnd = true
-            return { ...s, speed, phase: 'ready', message: '', position: 0, reading: null }
-          }
-          return { ...s, speed, reading: { part, parts: r.parts } }
-        })
-        if (isEnd) {
-          if (reading === claim) reading = null
-          stopPlayback()
-          return
-        }
-        if (moved.reading !== null && moved.reading !== undefined) await readFrom($, claim, moved.reading.part - 1)
-        return
-      }
-      // Step from the stored index (survives a reload); the functional write makes
-      // a double tap advance twice even though handlers overlap.
-      const last = b.items.length - 1
-      const moved = await update($, statusA, s => ({
-        ...s,
-        speed,
-        index:
-          a.type === 'next'
-            ? nextIndex(Math.min(s.index, last), last)
-            : prevIndex(Math.min(s.index, last)),
-      }))
-      await playFrom($, moved.index)
+    case 'prev':
+      await onStep($, a.type, b)
       return
-    }
     case 'replay':
-      if (reading !== null) {
-        // Replays the part being read (nothing yet while the text is still arriving).
-        if (st.reading) await readFrom($, reading, st.reading.part - 1)
-        return
-      }
-      if (b !== null) await playFrom($, st.index)
+      await onReplay($, st, b)
       return
     case 'toggle':
-      if (st.phase === 'playing' || st.phase === 'synthesizing') {
-        const at = (await positionNow($)) ?? 0
-        stopPlayback()
-        // Paused before the text of a just-pressed `t` arrived: that reading must not start.
-        if (reading !== null && !st.reading) reading = null
-        await setStatus($, { phase: 'paused', position: at })
-      } else if (reading !== null) {
-        // Paused mid-part: resume that part, a little before where it stopped.
-        if (st.reading && st.phase === 'paused') {
-          await readFrom($, reading, st.reading.part - 1, tailStart(st.position ?? 0))
-        }
-      } else if (b !== null) {
-        // Resume from where the pause stopped it (a little before, so no word is lost).
-        await playFrom($, st.index, st.phase === 'paused' ? tailStart(st.position ?? 0) : 0)
-      }
+      await onToggle($, st, b)
       return
     case 'slower':
-    case 'faster': {
-      const at = await positionNow($)
-      speed = a.type === 'faster' ? nextPresetUp(speed) : nextPresetDown(speed)
-      await setStatus($, {})
-      if (b !== null && (st.phase === 'playing' || st.phase === 'synthesizing')) {
-        // Carry on from where the listener is, at the new rate.
-        if (reading !== null) {
-          if (st.reading) await readFrom($, reading, st.reading.part - 1, tailStart(at ?? 0))
-        } else {
-          await playFrom($, st.index, tailStart(at ?? 0))
-        }
-      }
+    case 'faster':
+      await onSpeed($, a.type, st, b)
       return
-    }
-    case 'stop': {
-      const at = (await positionNow($)) ?? 0
-      stopPlayback()
-      // A claim whose text had not arrived yet has no status to come back to.
-      if (reading !== null && !st.reading) reading = null
-      await setStatus($, { phase: 'paused', position: at })
+    case 'stop':
+      await pause($, st)
       return
-    }
     case 'dismiss':
-      if (b !== null) await markBriefed($, tokenOf(b))
+      if (b !== null) await markBriefed($, briefedToken(b))
       return
     case 'dialog-sync':
       await update($, dialogA, () => dialogNow)
       return
-    case 'viewed': {
-      const key = `${a.id}#${a.index}`
-      await $.clock.sleep(HEARD_DWELL_MS)
-      // Still on screen after the dwell: read. The headline sits at the top of the pane all along.
-      // Not while the terminal is blurred: an open pane nobody looks at is not read.
-      if (viewingKey === key && !isBlurred) await markHeard($, a.id, [0, a.index])
+    case 'viewed':
+      await onViewed($, a)
       return
-    }
-    case 'ask': {
-      const question = a.question.trim()
-      if (question === '') return
-      await openPane($)
-      const asked = await read($, briefingA)
-      if (asked === null) {
-        $.ui.toast('No briefing to ask about yet: run /reentry first.')
-        return
-      }
-      await setStatus($, { asking: question, message: '' })
-      const digest = buildDigest(await loadRows($), opts.maxDigestChars)
-      const got = await askBriefer($, digest, opts.model, asked, question)
-      const qa: QA = { question, answer: got.answer, at: await $.clock.now(), ...(got.usage ? { usage: got.usage } : {}), ...(got.isError ? { isError: true } : {}) }
-      await addQA($, asked.id, qa)
-      await setStatus($, { asking: null })
-      if (got.isError) return
-      // Read the answer aloud unless something else plays now, or another briefing is viewed.
-      const now = await read($, statusA)
-      const viewed = await read($, briefingA)
-      const isIdle = reading === null && now.phase !== 'playing' && now.phase !== 'synthesizing'
-      if (isIdle && viewed?.id === asked.id) await readAnswer($, now.index, qa.at)
-      else await setStatus($, { message: 'Answer ready: l reads it aloud.' })
+    case 'ask':
+      await onAsk($, a.question)
       return
-    }
-    case 'listen': {
-      const qa = [...(b?.qa ?? [])].reverse().find(q => !q.isError)
-      if (b === null || qa === undefined) {
-        $.ui.toast('No answer to read yet: press a to ask the briefer.')
-        return
-      }
-      await readAnswer($, st.index, qa.at)
+    case 'listen':
+      await onListen($, st, b)
       return
-    }
-    case 'ask-dialog': {
-      if (isOwnAsk || b === null) {
-        if (b === null) $.ui.toast('No briefing to ask about yet: run /reentry first.')
-        return
-      }
-      const item = b.items[st.index]
-      const more = 'Explain the current item in more detail'
-      const changed = 'What changed since my last prompt?'
-      let answer = ''
-      isOwnAsk = true
-      try {
-        // Free text goes under "Other"; the two presets are the common asks.
-        answer = await $.ui.ask('What do you want to ask the briefer about this session?', {
-          header: 'Briefer',
-          options: [more, changed, 'Cancel'],
-        })
-      } catch {
-        return // dismissed
-      } finally {
-        isOwnAsk = false
-      }
-      if (answer === 'Cancel' || answer.trim() === '') return
-      const question = answer === more && item !== undefined ? `Explain this part of the briefing in more detail: ${item.script}` : answer
-      push({ type: 'ask', question })
+    case 'ask-dialog':
+      await onAskDialog($, st, b)
       return
-    }
     case 'closed':
-      // The pane is gone by some route (Escape, mouse, q, our own close): stop talking.
-      viewingKey = ''
-      stopPlayback()
-      await update($, viewA, v => ({ ...v, isHelp: false }))
-      if (st.phase === 'playing' || st.phase === 'synthesizing' || reading !== null || st.reading) {
-        reading = null
-        await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
-      }
+      await onClosed($, st)
       return
     case 'close':
-      // Our own $.ui.close is not heard by our ui.close hook (that one catches the
-      // person's close: Escape, the close mark, a mouse click), so stop here too.
-      viewingKey = ''
-      stopPlayback()
-      reading = null
-      await setStatus($, { phase: 'ready', reading: null })
-      await update($, viewA, v => ({ ...v, isHelp: false }))
-      await $.ui.close({ id: PANE })
+      await onClose($)
       return
   }
+}
+
+/** Back to ready on the first item: playback and any reading end. */
+function readyAtStart($: Engine): Promise<Status> {
+  stopPlayback()
+  reading = null
+  return setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
+}
+
+/** The reading claim is dropped: ready on the same item, position cleared. */
+function readyAfterReading($: Engine): Promise<Status> {
+  reading = null
+  return setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
+}
+
+async function onCompute($: Engine, a: ActionOf<'compute'>): Promise<void> {
+  const got = await compute($, false)
+  if (got !== null && a.isOffer && (got.isActive || a.isDialog) && !isBlurred) {
+    await offer($, got.briefing, a.isDialog)
+  }
+}
+
+/** Computes (forced or not), then views the newest briefing and plays it from the top. */
+async function computeAndPlay($: Engine, isForced: boolean): Promise<void> {
+  const got = await compute($, isForced)
+  if (got !== null) {
+    await viewNewest($)
+    await playFrom($, 0)
+  }
+}
+
+async function onBrief($: Engine): Promise<void> {
+  stopPlayback()
+  // A setup done since the last briefing counts from now on.
+  toolchain = null
+  serverFailures = 0
+  await openPane($)
+  await computeAndPlay($, true)
+}
+
+async function onPlay($: Engine): Promise<void> {
+  await openPane($)
+  // Cheap when the freshness key (and open dialog) still match the cached briefing.
+  await computeAndPlay($, false)
+}
+
+async function onStepView($: Engine, dir: 'older' | 'newer'): Promise<void> {
+  const list = await read($, historyA)
+  const view = await read($, viewA)
+  const to = stepView(view.viewed, list.length, dir)
+  if (to === view.viewed) return
+  // Another briefing: playback of this one ends; its clips stay on disk for later.
+  await readyAtStart($)
+  await showViewed($, list, to, view.isHelp)
+}
+
+async function onRead($: Engine, st: Status): Promise<void> {
+  if (reading !== null) {
+    // Reading (playing, paused, or the text still arriving): t again gives the briefing back at this item.
+    reading = null
+    stopPlayback()
+    await setStatus($, { phase: 'ready', message: '', position: 0, reading: null })
+    return
+  }
+  // Claim before the first await: a quick second t (or n) sees it, the atom is not written yet.
+  const claim: ReadClaim = { item: st.index }
+  reading = claim
+  // The snapshot above may predate another handler: take the item and briefing again.
+  claim.item = (await read($, statusA)).index
+  const now = await read($, briefingA)
+  const item = now?.items[claim.item]
+  if (item === undefined || item.kind !== 'question') {
+    if (reading === claim) reading = null
+    return
+  }
+  // Find out whether there is anything to read before stopping what plays now.
+  const parts = speechParts(await readableText($, item))
+  if (reading !== claim) return
+  if (parts.length === 0) {
+    reading = null
+    $.ui.toast('Nothing to read for this question.')
+    return
+  }
+  await readFrom($, claim, 0)
+}
+
+async function onStep($: Engine, dir: 'next' | 'prev', b: Briefing | null): Promise<void> {
+  if (b === null) return
+  const claim = reading
+  if (claim !== null) {
+    // Reading: n and p move by part. Decided inside the functional write, so a double tap
+    // moves twice and a tap after the end finds nothing to move.
+    let isEnd = false
+    const moved = await update($, statusA, (s): Status => {
+      const r = s.reading
+      if (r === null || r === undefined) return s // the text has not arrived yet: nothing to move
+      const part = dir === 'next' ? r.part + 1 : Math.max(1, r.part - 1)
+      if (part > r.parts) {
+        isEnd = true
+        return { ...s, speed, phase: 'ready', message: '', position: 0, reading: null }
+      }
+      return { ...s, speed, reading: { part, parts: r.parts } }
+    })
+    if (isEnd) {
+      if (reading === claim) reading = null
+      stopPlayback()
+      return
+    }
+    if (moved.reading !== null && moved.reading !== undefined) await readFrom($, claim, moved.reading.part - 1)
+    return
+  }
+  // Step from the stored index (survives a reload); the functional write makes
+  // a double tap advance twice even though handlers overlap.
+  const last = b.items.length - 1
+  const moved = await update($, statusA, s => ({
+    ...s,
+    speed,
+    index:
+      dir === 'next'
+        ? nextIndex(Math.min(s.index, last), last)
+        : prevIndex(Math.min(s.index, last)),
+  }))
+  await playFrom($, moved.index)
+}
+
+async function onReplay($: Engine, st: Status, b: Briefing | null): Promise<void> {
+  if (reading !== null) {
+    // Replays the part being read (nothing yet while the text is still arriving).
+    if (st.reading) await readFrom($, reading, st.reading.part - 1)
+    return
+  }
+  if (b !== null) await playFrom($, st.index)
+}
+
+/** `stop`, and `toggle` while audio is under way: pause where the listener is. */
+async function pause($: Engine, st: Status): Promise<void> {
+  const at = (await positionNow($)) ?? 0
+  stopPlayback()
+  // Paused before the text of a just-pressed `t` arrived: that reading must not start
+  // (a claim whose text had not arrived yet has no status to come back to).
+  if (reading !== null && !st.reading) reading = null
+  await setStatus($, { phase: 'paused', position: at })
+}
+
+async function onToggle($: Engine, st: Status, b: Briefing | null): Promise<void> {
+  if (isActivePhase(st.phase)) {
+    await pause($, st)
+  } else if (reading !== null) {
+    // Paused mid-part: resume that part, a little before where it stopped.
+    if (st.reading && st.phase === 'paused') {
+      await readFrom($, reading, st.reading.part - 1, tailStart(st.position ?? 0))
+    }
+  } else if (b !== null) {
+    // Resume from where the pause stopped it (a little before, so no word is lost).
+    await playFrom($, st.index, st.phase === 'paused' ? tailStart(st.position ?? 0) : 0)
+  }
+}
+
+async function onSpeed($: Engine, dir: 'slower' | 'faster', st: Status, b: Briefing | null): Promise<void> {
+  const at = await positionNow($)
+  speed = dir === 'faster' ? nextPresetUp(speed) : nextPresetDown(speed)
+  await setStatus($, {})
+  if (b !== null && isActivePhase(st.phase)) {
+    // Carry on from where the listener is, at the new rate.
+    if (reading !== null) {
+      if (st.reading) await readFrom($, reading, st.reading.part - 1, tailStart(at ?? 0))
+    } else {
+      await playFrom($, st.index, tailStart(at ?? 0))
+    }
+  }
+}
+
+async function onViewed($: Engine, a: ActionOf<'viewed'>): Promise<void> {
+  const key = `${a.id}#${a.index}`
+  await $.clock.sleep(HEARD_DWELL_MS)
+  // Still on screen after the dwell: read. The headline sits at the top of the pane all along.
+  // Not while the terminal is blurred: an open pane nobody looks at is not read.
+  if (viewingKey === key && !isBlurred) await markHeard($, a.id, [0, a.index])
+}
+
+async function onAsk($: Engine, raw: string): Promise<void> {
+  const question = raw.trim()
+  if (question === '') return
+  await openPane($)
+  const asked = await read($, briefingA)
+  if (asked === null) {
+    $.ui.toast('No briefing to ask about yet: run /reentry first.')
+    return
+  }
+  await setStatus($, { asking: question, message: '' })
+  const digest = buildDigest(await loadRows($), opts.maxDigestChars)
+  const got = await askBriefer($, digest, opts.model, asked, question)
+  const qa: QA = { question, answer: got.answer, at: await $.clock.now(), ...(got.usage ? { usage: got.usage } : {}), ...(got.isError ? { isError: true } : {}) }
+  await addQA($, asked.id, qa)
+  await setStatus($, { asking: null })
+  if (got.isError) return
+  // Read the answer aloud unless something else plays now, or another briefing is viewed.
+  const now = await read($, statusA)
+  const viewed = await read($, briefingA)
+  const isIdle = reading === null && !isActivePhase(now.phase)
+  if (isIdle && viewed?.id === asked.id) await readAnswer($, now.index, qa.at)
+  else await setStatus($, { message: 'Answer ready: l reads it aloud.' })
+}
+
+async function onListen($: Engine, st: Status, b: Briefing | null): Promise<void> {
+  const qa = newestAnswer(b)
+  if (b === null || qa === undefined) {
+    $.ui.toast('No answer to read yet: press a to ask the briefer.')
+    return
+  }
+  await readAnswer($, st.index, qa.at)
+}
+
+async function onAskDialog($: Engine, st: Status, b: Briefing | null): Promise<void> {
+  if (isOwnAsk || b === null) {
+    if (b === null) $.ui.toast('No briefing to ask about yet: run /reentry first.')
+    return
+  }
+  const item = b.items[st.index]
+  const more = 'Explain the current item in more detail'
+  const changed = 'What changed since my last prompt?'
+  let answer = ''
+  isOwnAsk = true
+  try {
+    // Free text goes under "Other"; the two presets are the common asks.
+    answer = await $.ui.ask('What do you want to ask the briefer about this session?', {
+      header: 'Briefer',
+      options: [more, changed, 'Cancel'],
+    })
+  } catch {
+    return // dismissed
+  } finally {
+    isOwnAsk = false
+  }
+  if (answer === 'Cancel' || answer.trim() === '') return
+  const question = answer === more && item !== undefined ? `Explain this part of the briefing in more detail: ${item.script}` : answer
+  push({ type: 'ask', question })
+}
+
+/** The pane is gone by some route (Escape, mouse, q, our own close): stop talking. */
+async function onClosed($: Engine, st: Status): Promise<void> {
+  viewingKey = ''
+  stopPlayback()
+  await update($, viewA, v => ({ ...v, isHelp: false }))
+  if (isActivePhase(st.phase) || reading !== null || st.reading) {
+    await readyAfterReading($)
+  }
+}
+
+/**
+ * Our own $.ui.close is not heard by our ui.close hook (that one catches the person's
+ * close: Escape, the close mark, a mouse click), so stop here too. Unlike `closed`, it
+ * keeps `message` and `position`.
+ */
+async function onClose($: Engine): Promise<void> {
+  viewingKey = ''
+  stopPlayback()
+  reading = null
+  await setStatus($, { phase: 'ready', reading: null })
+  await update($, viewA, v => ({ ...v, isHelp: false }))
+  await $.ui.close({ id: PANE })
 }
 
 async function safeHandle($: Engine, a: Action): Promise<void> {
@@ -1418,8 +1531,7 @@ export async function start($: Engine): Promise<void> {
     argumentHint: '[stop|setup|ask [question]]',
   })
   // Playback is afplay: macOS only. Elsewhere nothing starts (no driver, no polling).
-  const platform = (await $.session.info()).platform
-  isUnsupported = platform !== undefined && platform !== 'macos' && platform !== 'unknown'
+  isUnsupported = isUnsupportedPlatform((await $.session.info()).platform)
   if (isUnsupported) return
   // Keep a speed changed with -/= across hot reloads: a saved speed that is not the
   // atom's untouched default (1.5 now, 1.4 in older versions) wins over the configured
@@ -1509,10 +1621,6 @@ export async function originText($: Engine, uuid: string): Promise<string> {
   return p
 }
 
-export async function openBriefingPane($: Engine): Promise<void> {
-  await $.ui.open({ id: PANE, title: 'Re-entry briefing', focus: true, closeOnEscape: true })
-}
-
 export async function clearPending($: Engine): Promise<void> {
   await update($, pendingA, () => null)
 }
@@ -1520,7 +1628,7 @@ export async function clearPending($: Engine): Promise<void> {
 /** `y`: the newest answer of the viewed briefing, appended to the person's prompt draft as a note. */
 export async function appendAnswerToPrompt($: Engine): Promise<void> {
   const b = await read($, briefingA)
-  const qa = [...(b?.qa ?? [])].reverse().find(q => !q.isError)
+  const qa = newestAnswer(b)
   if (qa === undefined) {
     $.ui.toast('No answer to add yet: ask the briefer first (a).')
     return

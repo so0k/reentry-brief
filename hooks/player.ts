@@ -1,5 +1,5 @@
 // Pure helpers for the player: items, speed, clip names, synth protocol.
-import type { Briefing, Item } from '../types'
+import type { Briefing, Item, Phase, QA, Status, View } from '../types'
 import { excerptOf, fingerprint } from './digest'
 import type { Digest } from './digest'
 import type { Summary } from './summarize'
@@ -29,6 +29,9 @@ export function nextPresetDown(speed: number): number {
   const at = PRESETS.indexOf(nearestPreset(speed))
   return PRESETS[Math.max(0, at - 1)] as number
 }
+
+/** Audio is under way: a clip is being made or played. */
+export const isActivePhase = (p: Phase): boolean => p === 'playing' || p === 'synthesizing'
 
 /** "1.5×", "1×", "1.25×". */
 export const formatRate = (speed: number): string => `${nearestPreset(speed)}\u00d7`
@@ -280,6 +283,10 @@ export const nextIndex = (index: number, count: number): number =>
 
 export const prevIndex = (index: number): number => Math.max(index - 1, 0)
 
+/** Playback is afplay: macOS only. An unknown or unreported platform is given the benefit of the doubt. */
+export const isUnsupportedPlatform = (platform: string | undefined): boolean =>
+  platform !== undefined && platform !== 'macos' && platform !== 'unknown'
+
 /** Rex: is `blockId` the focused block of the active window in `rex session inspect --json`? */
 export function isBlockFocused(inspect: unknown, blockId: string): boolean | null {
   if (typeof inspect !== 'object' || inspect === null) return null
@@ -326,7 +333,6 @@ export function parseControl(text: string): ControlCommand[] {
 // button and replay live in the pane. Pessimistic rows = 1 + buttons <= 6, layout
 // rows = 2; the node gets the other 6.
 
-export const DIALOG_ROW_BUDGET = 12
 export const DIALOG_COLS = 40
 export const STRIP_MAX_ROWS = 6
 export const BUTTON_PAD = 4
@@ -359,8 +365,9 @@ export const rowWidth = (row: readonly { label: string }[], pad = BUTTON_PAD): n
 // A Button draws `[ label ]` (4 columns of chrome); `plain` draws `k: label` (3, and
 // shows the hotkey). A Button holding a Box among its children is a "card": the
 // terminal draws no brackets and keeps ONE column at its left (where the focus or
-// pointer draws a bar). The pane's controls are cards, so the row is 32 columns of
-// glyphs-and-chrome plus the rate and gaps: one line well under 60 columns.
+// pointer draws a bar). The pane's controls are cards, so the row is 35 columns of
+// glyphs-and-chrome plus the rate and gaps: 52 columns at 1.5× with every control
+// present (controlsWidth), one line well under 60 columns.
 
 export const CARD_PAD = 1
 export const CONTROL_GAP = 1
@@ -625,6 +632,8 @@ export function stripPlan(i: StripInput): StripPlan {
 export const HISTORY_MAX = 10
 /** Excerpts are capped when a briefing is kept in $.store (the store is shared and capped at 4 MiB). */
 export const STORED_EXCERPT_CHARS = 600
+/** Follow-up answers are capped too when stored. */
+export const STORED_ANSWER_CHARS = 3000
 
 /**
  * Adds `b` as the newest entry (history is oldest first, capped at HISTORY_MAX).
@@ -639,6 +648,9 @@ export function pushHistory(list: readonly Briefing[], b: Briefing): { list: Bri
   const over = Math.max(0, kept.length - HISTORY_MAX)
   return { list: kept.slice(over), dropped: [...dropped, ...kept.slice(0, over)] }
 }
+
+/** The newest follow-up of `b` that has an answer (not an error); undefined when none. */
+export const newestAnswer = (b: Briefing | null): QA | undefined => [...(b?.qa ?? [])].reverse().find(q => !q.isError)
 
 /** An item counts as read once it has been the pane's current item this long. */
 export const HEARD_DWELL_MS = 5000
@@ -663,9 +675,6 @@ export const compactBriefing = (b: Briefing): Briefing => ({
   items: b.items.map(it => ({ ...it, excerpt: it.excerpt.slice(0, STORED_EXCERPT_CHARS) })),
   ...(b.qa ? { qa: b.qa.map(q => ({ ...q, answer: q.answer.slice(0, STORED_ANSWER_CHARS) })) } : {}),
 })
-
-/** Follow-up answers are capped too when stored. */
-export const STORED_ANSWER_CHARS = 3000
 
 /** A stored value read back as a history list (junk entries dropped, capped). */
 export function parseHistory(raw: unknown): Briefing[] {
@@ -717,6 +726,28 @@ export type HeaderInput = {
   reading?: { part: number; parts: number } | null
   readingWhat?: 'origin' | 'answer' | null
 }
+
+/** The pane header's input for the viewed briefing `b` and the status. */
+export const paneHeader = (view: View, b: Briefing, st: Status): HeaderInput => ({
+  viewed: view.viewed,
+  count: Math.max(view.count, view.viewed + 1),
+  createdAt: b.createdAt ?? 0,
+  index: st.index,
+  items: b.items.length,
+  speed: st.speed,
+  reading: st.reading,
+  readingWhat: st.readingWhat,
+})
+
+/** The item is a question (it has an origin message, and maybe text to read). */
+export const isQuestionItem = (item: Item | undefined): item is Item => item !== undefined && item.kind === 'question'
+
+/** A question whose first statement can be scrolled to (📍): it has an on-screen fingerprint. */
+export const hasOrigin = (item: Item | undefined): item is Item => isQuestionItem(item) && item.originPrint !== ''
+
+/** A question with text to show and read aloud (🔊): the full origin message, else its excerpt. */
+export const hasReadableText = (item: Item | undefined, fullOrigin: string): item is Item =>
+  isQuestionItem(item) && (fullOrigin !== '' || item.excerpt !== '')
 
 /** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼); "· reading 2/7" while reading. */
 export const headerText = (h: HeaderInput): string =>
