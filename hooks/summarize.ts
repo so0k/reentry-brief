@@ -1,6 +1,6 @@
 import { promptsAfter } from './digest'
 import type { Digest, Role } from './digest'
-import type { Dialog } from '../types'
+import type { Briefing, Dialog, QA, Usage } from '../types'
 
 export type Question = {
   label: string
@@ -49,7 +49,12 @@ Rules:
 - script is what will be read aloud: 3 to 6 plain sentences, no markdown, no lists, no symbols. Expand shorthand (like "D2" or "option B") into what it actually is. Give the options, Claude's recommendation if one exists, and exactly what answer is needed. When checkInsWaiting is above 0, say how old it is, for example "first raised three check-ins ago, still unanswered". For a question on the open dialog say it is on the screen now.
 - updates is a short spoken catch-up (2 to 5 sentences) of what was done since the latest human prompt.
 - headline is one spoken sentence on where the work stands (what was achieved or is in progress). Do NOT mention how many questions are waiting or that anything is waiting on the user: the player announces the count right after it.
-- If nothing is waiting on the user, questions is an empty array.`
+- If nothing is waiting on the user, questions is an empty array.
+- When the input has a "Previous briefing" section, the user already heard that briefing. Do not repeat it:
+  - updates covers only what happened after BOTH the latest human prompt and the row the previous briefing covered (whichever is later). Never restate work it already reported. If nothing new happened since, updates is an empty string.
+  - headline says what changed since the previous briefing. If nothing meaningful changed, say so in a few words instead of restating its headline.
+  - Still list EVERY question that is open now, including ones the previous briefing already read out (the player counts them). For a question it already covered that has not changed, the script is only 1 or 2 sentences: say it is still open from the last briefing, name the decision in a few words and what answer is needed. Do not repeat the full background or options again. Give the full 3 to 6 sentence script only for new questions or ones whose options or context changed.
+  - Do not bring back a question from the previous briefing unless it is still open in the rows.`
 
 /** The open dialog as a prompt section; '' when none. */
 export function dialogSection(dialog: Dialog | null | undefined): string {
@@ -61,13 +66,69 @@ export function dialogSection(dialog: Dialog | null | undefined): string {
   return `\n\nOpen dialog (an AskUserQuestion is on the user's screen right now):\n${lines.join('\n')}`
 }
 
-export function buildPrompt(digest: Digest, dialog?: Dialog | null): string {
+const PREVIOUS_CAP = 4000
+
+/**
+ * The items of `b` the user took in. A briefing stored before `heard` existed counts
+ * as wholly heard when it is the one the user last played (`legacyToken`).
+ */
+export function heardItems(b: Briefing, legacyToken = ''): number[] {
+  if (Array.isArray(b.heard)) return b.heard.filter(i => Number.isInteger(i) && i >= 0 && i < b.items.length)
+  return legacyToken !== '' && `${b.key}|${b.dialogId}` === legacyToken ? b.items.map((_, i) => i) : []
+}
+
+/**
+ * The briefing the next one should not repeat: the newest real one of an earlier point
+ * in the conversation (`key` differs) that the user took in at least in part.
+ */
+export function pickPrevious(history: readonly Briefing[], key: string, legacyToken = ''): Briefing | null {
+  for (let i = history.length - 1; i >= 0; i--) {
+    const b = history[i] as Briefing
+    if (b.key === key || b.isFallback) continue
+    if (heardItems(b, legacyToken).length > 0) return b
+  }
+  return null
+}
+
+/**
+ * What the user took in of the last briefing, as a prompt section ('' when nothing), so
+ * the new one can skip it. Its key (last Claude row it covered) is located in the digest.
+ */
+export function previousSection(prev: Briefing | null | undefined, digest: Digest, legacyToken = ''): string {
+  if (prev === null || prev === undefined || prev.isFallback) return ''
+  const heard = new Set(heardItems(prev, legacyToken))
+  if (heard.size === 0) return ''
+  const at = digest.rows.findIndex(r => r.uuid !== '' && r.uuid === prev.key) + 1
+  const covered =
+    at > 0
+      ? `It covered the conversation up to row #${at}; rows after #${at} are new since then.`
+      : digest.isTruncated
+        ? 'It covered rows older than this digest; every row here may be new.'
+        : 'Where it stopped is not known.'
+  const lines: string[] = []
+  prev.items.forEach((it, i) => {
+    if (!heard.has(i)) return
+    if (it.kind === 'headline' && prev.headline !== '') lines.push(`Headline: ${prev.headline}`)
+    else if (it.kind === 'question') {
+      lines.push(`Question "${it.title.replace(/^\d+\.\s*/, '')}": ${it.script.replace(/^Question \d+ of \d+\.\s*/, '')}`)
+    } else if (it.kind === 'updates') lines.push(`Updates: ${it.script.replace(/^Meanwhile\.\s*/, '')}`)
+  })
+  for (const qa of prev.qa ?? []) {
+    if (!qa.isError) lines.push(`The user asked: ${qa.question}\nAnswered: ${qa.answer}`)
+  }
+  if (lines.length === 0) return ''
+  let body = lines.join('\n')
+  if (body.length > PREVIOUS_CAP) body = `${body.slice(0, PREVIOUS_CAP)} [...]`
+  return `\n\nPrevious briefing: what the user already heard or read of it (do not repeat it; parts they skipped are left out). ${covered}\n${body}`
+}
+
+export function buildPrompt(digest: Digest, dialog?: Dialog | null, previous?: Briefing | null, legacyToken = ''): string {
   const marker =
     digest.lastHumanRow > 0
       ? `The latest human prompt is row #${digest.lastHumanRow}.`
       : 'There is no human prompt in this digest.'
   const cut = digest.isTruncated ? ' Older rows were dropped.' : ''
-  return `${marker}${cut}\n\nConversation (${digest.rows.length} rows):\n\n${digest.text}${dialogSection(dialog)}`
+  return `${marker}${cut}\n\nConversation (${digest.rows.length} rows):\n\n${digest.text}${dialogSection(dialog)}${previousSection(previous, digest, legacyToken)}`
 }
 
 const clean = (v: unknown): string => (typeof v === 'string' ? v.trim() : '')
@@ -154,15 +215,40 @@ export function fallbackSummary(digest: Digest): Summary {
 }
 
 export type CompleteResult =
-  | { isAnswered: true; text: string }
-  | { isAnswered: false; reason: string }
+  | { isAnswered: true; text: string; usage?: Usage }
+  | { isAnswered: false; reason: string; usage?: Usage }
+
+/** The four counts, or undefined when the reply carried none. */
+export function usageOf(v: unknown): Usage | undefined {
+  if (typeof v !== 'object' || v === null) return undefined
+  const u = v as Record<string, unknown>
+  const n = (k: string): number => (typeof u[k] === 'number' && Number.isFinite(u[k]) ? (u[k] as number) : 0)
+  return {
+    input_tokens: n('input_tokens'),
+    output_tokens: n('output_tokens'),
+    cache_read_input_tokens: n('cache_read_input_tokens'),
+    cache_creation_input_tokens: n('cache_creation_input_tokens'),
+  }
+}
+
+/** All input tokens the model read: uncached, cache-read and cache-written. */
+export const contextTokens = (u: Usage): number =>
+  u.input_tokens + u.cache_read_input_tokens + u.cache_creation_input_tokens
+
+const kTokens = (n: number): string => (n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1)}k` : String(n))
+
+/** "context 52k tokens (48k cached) · 640 out" */
+export function usageText(u: Usage): string {
+  const cached = u.cache_read_input_tokens
+  return `context ${kTokens(contextTokens(u))} tokens${cached > 0 ? ` (${kTokens(cached)} cached)` : ''} \u00b7 ${kTokens(u.output_tokens)} out`
+}
 
 type ModelCaller = {
   model: {
     complete: (
       args: {
         model: string
-        prompt: string
+        prompt: string | readonly { text: string; cache?: true }[]
         system?: string
         maxTokens?: number
         schema?: Record<string, unknown>
@@ -180,13 +266,15 @@ export async function summarize(
   model: string,
   signal?: AbortSignal,
   dialog?: Dialog | null,
-): Promise<{ summary: Summary; isFallback: boolean }> {
+  previous?: Briefing | null,
+  legacyToken = '',
+): Promise<{ summary: Summary; isFallback: boolean; usage?: Usage }> {
   try {
     const out = await $.model.complete(
       {
         model,
         system: SYSTEM,
-        prompt: buildPrompt(digest, dialog),
+        prompt: buildPrompt(digest, dialog, previous, legacyToken),
         maxTokens: 8000,
         schema: SUMMARY_SCHEMA,
         timeoutMs: 120000,
@@ -200,10 +288,67 @@ export async function summarize(
         digest.rows.map(r => r.role),
         dialogSection(dialog) !== '',
       )
-      if (summary !== null) return { summary, isFallback: false }
+      if (summary !== null) return { summary, isFallback: false, usage: usageOf(out.usage) }
     }
   } catch {
     // fall through to the fallback
   }
   return { summary: fallbackSummary(digest), isFallback: true }
+}
+
+// ---- follow-up questions to the briefer --------------------------------------------
+
+export const ASK_SYSTEM = `You answer a developer's follow-up question about a long coding session with Claude, right after they listened to a spoken briefing of it.
+The conversation is given as rows "[#n USER]" and "[#n CLAUDE]": what the user typed and the prose Claude wrote. Tool calls, file contents and command output are NOT included.
+Rules:
+- Answer from the conversation. Prefer the details Claude already explained there (names, numbers, file paths, reasons, trade-offs); say which row it comes from when that helps ("as Claude explained in row 412").
+- If the conversation does not hold the answer, say so plainly in one sentence and say what to ask Claude in the main session instead. Never invent details.
+- The answer is read aloud and shown in a narrow pane: plain sentences, no markdown, no lists, no code blocks. Usually 2 to 6 sentences; longer only when the question asks for detail.
+- Expand shorthand (like "D2" or "option B") into what it actually is.`
+
+/** Follow-ups kept per briefing (and sent back as the thread). */
+export const QA_MAX = 10
+const THREAD_CAP = 6000
+
+/**
+ * The ask prompt: the conversation first as its own cached block (a later question on
+ * the same conversation reads it from the cache), then the briefing, the thread, the question.
+ */
+export function buildAskPrompt(digest: Digest, b: Briefing | null, question: string): { text: string; cache?: true }[] {
+  const head = `Conversation (${digest.rows.length} rows${digest.isTruncated ? ', older rows dropped' : ''}):\n\n${digest.text}`
+  const parts: string[] = []
+  if (b !== null) {
+    const brief = b.items.map(it => it.script).join('\n')
+    parts.push(`The briefing the user heard:\n${brief}`)
+    let thread = (b.qa ?? [])
+      .filter(q => !q.isError)
+      .map(q => `Q: ${q.question}\nA: ${q.answer}`)
+      .join('\n\n')
+    if (thread.length > THREAD_CAP) thread = thread.slice(thread.length - THREAD_CAP)
+    if (thread !== '') parts.push(`Earlier follow-ups:\n${thread}`)
+  }
+  parts.push(`The user's question: ${question.trim()}`)
+  return [{ text: head, cache: true }, { text: parts.join('\n\n') }]
+}
+
+/** One follow-up answer; never throws. `isError` answers say why there is none. */
+export async function askBriefer(
+  $: ModelCaller,
+  digest: Digest,
+  model: string,
+  b: Briefing | null,
+  question: string,
+  signal?: AbortSignal,
+): Promise<{ answer: string; usage?: Usage; isError: boolean }> {
+  try {
+    const out = await $.model.complete(
+      { model, system: ASK_SYSTEM, prompt: buildAskPrompt(digest, b, question), maxTokens: 2000, timeoutMs: 90000 },
+      { signal },
+    )
+    const usage = usageOf(out.usage)
+    if (out.isAnswered && out.text.trim() !== '') return { answer: out.text.trim(), usage, isError: false }
+    return { answer: `No answer (${out.isAnswered ? 'empty reply' : out.reason}).`, usage, isError: true }
+  } catch (err) {
+    return { answer: `No answer (${String(err)}).`, isError: true }
+  }
 }

@@ -1,9 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 import { buildDigest } from './digest'
 import type { Briefing } from '../types'
-import { CARD_PAD, CONTROLS, CONTROL_GAP, CONTROL_MAX_COLUMNS, HELP_LINES, controlsWidth, originLabel, plainText, HISTORY_MAX, STRIP_MAX_ROWS, ageText, baseClipPath, buildItems, cellWidth, clipPath, clipsToPrune, compactBriefing, formatClock, formatRate, headerText, parseHistory, pushHistory, rowWidth, stepView, isBlockFocused, nearestPreset, nextPresetDown, nextPresetUp, orderQuestions, parseControl, parseServerLine, parseSynthOutput, planLayoutRows, planRows, splitLines, stretchArgv, stripPlan, basePosition, tailArgv, tailStart, wavSeconds } from './player'
+import { CARD_PAD, CONTROLS, CONTROL_GAP, CONTROL_MAX_COLUMNS, HELP_LINES, controlsWidth, originLabel, plainText, HISTORY_MAX, STRIP_MAX_ROWS, ageText, baseClipPath, buildItems, cellWidth, clipPath, clipsToPrune, compactBriefing, formatClock, formatRate, headerText, parseHistory, pushHistory, rowWidth, stepView, isBlockFocused, nearestPreset, nextPresetDown, nextPresetUp, orderQuestions, parseControl, parseServerLine, parseSynthOutput, planLayoutRows, planRows, splitLines, stretchArgv, encodeArgv, mimeOf, addHeard, stripPlan, basePosition, tailArgv, tailStart, wavSeconds } from './player'
 import { findRequestId, noteSeen, resetSeen } from './origin'
-import { SUMMARY_SCHEMA, buildPrompt, fallbackSummary, parseSummary, summarize } from './summarize'
+import { SUMMARY_SCHEMA, askBriefer, buildAskPrompt, buildPrompt, fallbackSummary, heardItems, parseSummary, pickPrevious, previousSection, summarize, usageText } from './summarize'
+import { buildBriefing } from './player'
 
 const rows = [
   { role: 'user' as const, text: 'Add caching', uuid: 'u1' },
@@ -42,8 +43,8 @@ test('summarize uses a stubbed model', async () => {
   let sent = ''
   const fake = {
     model: {
-      complete: async (req: { prompt: string }) => {
-        sent = req.prompt
+      complete: async (req: { prompt: string | readonly { text: string }[] }) => {
+        sent = typeof req.prompt === 'string' ? req.prompt : req.prompt.map(p => p.text).join('')
         return { isAnswered: true as const, text: GOOD }
       },
     },
@@ -76,11 +77,17 @@ test('player helpers: speed clamp, clip names, synth output, rex focus', async (
   expect(nextPresetDown(1.25)).toBe(1)
   expect(nextPresetDown(1)).toBe(1) // stops at 1x
   expect(formatRate(1.5)).toBe('1.5\u00d7')
-  expect(clipPath('/d', 'b1', 2, 1.25, 'am_michael', 'hi')).toMatch(/^\/d\/clips\/b1-2-x1\.25-am_michael-[a-z0-9]+\.wav$/)
+  expect(clipPath('/d', 'b1', 2, 1.25, 'am_michael', 'hi')).toMatch(/^\/d\/clips\/b1-2-x1\.25-am_michael-[a-z0-9]+\.m4a$/)
+  expect(clipPath('/d', 'b1', 2, 1.25, 'am_michael', 'hi', 'wav')).toMatch(/\.wav$/)
+  expect(baseClipPath('/d', 'b1', 2, 'v', 'a', 'wav')).toBe(baseClipPath('/d', 'b1', 2, 'v', 'a').replace(/\.m4a$/, '.wav'))
   expect(clipPath('/d', 'b1', 2, 1, 'v', 'a')).toBe(baseClipPath('/d', 'b1', 2, 'v', 'a'))
   expect(baseClipPath('/d', 'b1', 2, 'v', 'a')).toMatch(/b1-2-base-v-/)
   expect(clipPath('/d', 'b1', 2, 1.5, 'v', 'a')).not.toBe(clipPath('/d', 'b1', 2, 1.5, 'v', 'b'))
-  expect(stretchArgv('ff', 'in.wav', 1.5, 'o.part')).toEqual(['ff', '-loglevel', 'error', '-y', '-i', 'in.wav', '-filter:a', 'atempo=1.5', '-f', 'wav', 'o.part'])
+  expect(stretchArgv('ff', 'in.wav', 1.5, 'o.part', 'wav')).toEqual(['ff', '-loglevel', 'error', '-y', '-i', 'in.wav', '-filter:a', 'atempo=1.5', '-f', 'wav', 'o.part'])
+  expect(stretchArgv('ff', 'in.m4a', 1.5, 'o.part')).toEqual(['ff', '-loglevel', 'error', '-y', '-i', 'in.m4a', '-filter:a', 'atempo=1.5', '-c:a', 'libopus', '-b:a', '32k', '-f', 'mp4', 'o.part'])
+  expect(encodeArgv('ff', 'in.wav', 'o.part')).toEqual(['ff', '-loglevel', 'error', '-y', '-i', 'in.wav', '-c:a', 'libopus', '-b:a', '32k', '-f', 'mp4', 'o.part'])
+  expect(mimeOf('/d/x.m4a')).toBe('audio/mp4')
+  expect(mimeOf('/d/x.wav')).toBe('audio/wav')
   expect(splitLines('a\nb\nc')).toEqual({ lines: ['a', 'b'], rest: 'c' })
   expect(parseServerLine('{"id":"r1","out":"/x","seconds":2}')).toMatchObject({ id: 'r1', out: '/x' })
   expect(parseServerLine('{"id":"r1","error":"no"}')?.error).toBe('no')
@@ -258,7 +265,7 @@ test('stepView stays inside the history; headerText reads Briefing n/m · HH:MM 
 
 test('help lists every key with its icon, the presets, the click-only strip and /reentry', () => {
   const help = HELP_LINES.join('\n')
-  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'q', '?']) expect(help).toContain(`${k} `)
+  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'a', 'y', 'q', '?']) expect(help).toContain(`${k} `)
   for (const icon of ['\u23ee', '\u23ed', '\u25c0', '\u25b6', '\u23ef', '\u{1f501}', '\u{1f53d}', '\u{1f53c}', '\u{1f4cd}', '\u{1f50a}', '\u2716']) expect(help).toContain(icon)
   expect(help).toMatch(/stops at 1\u00d7/)
   expect(help).toMatch(/wraps to 1\u00d7/)
@@ -272,7 +279,7 @@ test('pane controls: real chrome (1 column per card) puts the whole row, rate in
   expect(CARD_PAD).toBe(1)
   expect(rowWidth([{ label: '\u{1f53d}' }], CARD_PAD)).toBe(3)
   expect(rowWidth([{ label: '\u{1f53d}' }])).toBe(6) // a `[ label ]` Button is 4 columns of chrome
-  expect(CONTROLS.map(c => c.hotkey)).toEqual(['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'q', '?'])
+  expect(CONTROLS.map(c => c.hotkey)).toEqual(['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'a', 'q', '?'])
   for (const speed of [1, 1.25, 1.5, 1.75, 2]) expect(controlsWidth(speed)).toBeLessThanOrEqual(CONTROL_MAX_COLUMNS)
   expect(controlsWidth(1.5)).toBe(rowWidth(CONTROLS, CARD_PAD) + 4 + CONTROLS.length * CONTROL_GAP)
 })
@@ -312,4 +319,69 @@ test('wavSeconds reads the data size over the byte rate; junk is null', () => {
   put(40, 96000)
   expect(wavSeconds(btoa(String.fromCharCode(...h)))).toBe(2)
   expect(wavSeconds('UklGRg==')).toBeNull()
+})
+
+test('previousSection gives what was heard of the last briefing and where it stopped', async () => {
+  const more = [...rows, { role: 'user' as const, text: 'Go with D2', uuid: 'u2' }, { role: 'assistant' as const, text: 'Done.', uuid: 'a2' }]
+  const d = buildDigest(more, 10000)
+  const summary = parseSummary(GOOD, 2)
+  if (summary === null) throw new Error('no summary')
+  const built = buildBriefing('p1', 'a1', summary, digest, false)
+  // nothing heard (and not the legacy last-played one): nothing to skip
+  expect(previousSection(built, d)).toBe('')
+  const prev = { ...built, heard: [0, 1, 2] }
+  const section = previousSection(prev, d)
+  expect(section).toContain('Previous briefing')
+  expect(section).toContain('up to row #2')
+  expect(section).toContain('Question "Cache": Pick redis or in-memory.')
+  expect(section).toContain('Updates: Nothing else changed.')
+  expect(section).not.toContain('Question 1 of 1')
+  expect(section).not.toContain('Meanwhile.')
+  expect(buildPrompt(d, null, prev)).toContain('Previous briefing')
+  expect(buildPrompt(d)).not.toContain('Previous briefing')
+  expect(previousSection({ ...prev, isFallback: true }, d)).toBe('')
+  expect(previousSection({ ...prev, key: 'gone' }, d)).toContain('not known')
+  // only the heard items: the question was skipped
+  const partial = previousSection({ ...built, heard: [0, 2] }, d)
+  expect(partial).toContain('Headline:')
+  expect(partial).toContain('Updates:')
+  expect(partial).not.toContain('Cache')
+  // a briefing stored before 0.7.0 counts as heard when it is the one last played
+  expect(heardItems(built, 'a1|')).toEqual([0, 1, 2])
+  expect(heardItems(built, 'other|')).toEqual([])
+  // follow-ups asked about it count as said too
+  expect(previousSection({ ...prev, qa: [{ question: 'Why D2?', answer: 'No server to run.', at: 1 }] }, d)).toContain('The user asked: Why D2?')
+})
+
+test('pickPrevious: the newest heard briefing of an earlier point; addHeard dedupes', async () => {
+  const summary = parseSummary(GOOD, 2)
+  if (summary === null) throw new Error('no summary')
+  const b = (id: string, key: string) => buildBriefing(id, key, summary, digest, false)
+  const list = [{ ...b('x1', 'k1'), heard: [0] }, b('x2', 'k2'), { ...b('x3', 'k3'), heard: [1] }]
+  expect(pickPrevious(list, 'k4')?.id).toBe('x3')
+  expect(pickPrevious(list, 'k3')?.id).toBe('x1') // same point is skipped; x2 was never heard
+  expect(pickPrevious([b('x2', 'k2')], 'k4')).toBeNull()
+  expect(pickPrevious([{ ...b('x5', 'k5'), heard: [0], isFallback: true }], 'k4')).toBeNull()
+  const once = addHeard(list, 'x2', [2, 0, 9])
+  expect(once[1]?.heard).toEqual([0, 2])
+  expect(addHeard(once, 'x2', [0])).toBe(once)
+})
+
+test('ask: the conversation is a cached block first, then briefing, thread and question; usage is told', async () => {
+  const summary = parseSummary(GOOD, 2)
+  if (summary === null) throw new Error('no summary')
+  const b = { ...buildBriefing('p1', 'a1', summary, digest, false), qa: [{ question: 'First?', answer: 'First answer.', at: 1 }] }
+  const blocks = buildAskPrompt(digest, b, ' How does redis help? ')
+  expect(blocks[0]?.cache).toBe(true)
+  expect(blocks[0]?.text).toContain('[#2 CLAUDE]')
+  expect(blocks[1]?.text).toContain('Pick redis or in-memory.')
+  expect(blocks[1]?.text).toContain('Q: First?\nA: First answer.')
+  expect(blocks[1]?.text).toMatch(/The user's question: How does redis help\?$/)
+  const usage = { input_tokens: 200, output_tokens: 150, cache_read_input_tokens: 12000, cache_creation_input_tokens: 0 }
+  const fake = { model: { complete: async () => ({ isAnswered: true as const, text: ' It keeps the cache across restarts. ', usage }) } }
+  const got = await askBriefer(fake, digest, 'haiku', b, 'Why?')
+  expect(got).toEqual({ answer: 'It keeps the cache across restarts.', usage, isError: false })
+  expect(usageText(usage)).toBe('context 12k tokens (12k cached) \u00b7 150 out')
+  const none = { model: { complete: async () => ({ isAnswered: false as const, reason: 'api-error' }) } }
+  expect((await askBriefer(none, digest, 'haiku', b, 'Why?')).isError).toBe(true)
 })

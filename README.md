@@ -18,7 +18,7 @@ A Claude Code mod that speaks a **re-entry briefing** when you come back to a se
 | Kokoro model `kokoro-v1.0.onnx` | 325,532,387 bytes | `~/.cache/reentry-brief/models/` |
 | Kokoro voices `voices-v1.0.bin` | 28,214,398 bytes | `~/.cache/reentry-brief/models/` |
 | ffmpeg (optional, via Homebrew, with its dependencies) | about 135 MB | Homebrew's prefix |
-| Rendered clips | about 10 MB per briefing; deleted after 7 days, or when a session passes 10 briefings | the plugin's data folder |
+| Rendered clips | about 1 MB per briefing (Opus; about 10 MB as WAV when ffmpeg cannot encode Opus); deleted after 7 days, or when a session passes 10 briefings | the plugin's data folder |
 
 The models (353 MB together) are downloaded once from `https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/`, the Python packages from PyPI. After that, speech is rendered entirely on your machine.
 
@@ -89,9 +89,10 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 
 ## Usage
 
-- `/reentry` (or `ctrl+x v`): build and play the briefing now. `/reentry stop` stops it. `/reentry setup` checks the voice setup. (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
+- `/reentry` (or `ctrl+x v`): build and play the briefing now. `/reentry stop` stops it. `/reentry setup` checks the voice setup. `/reentry ask <question>` asks the briefer a follow-up; a bare `/reentry ask` opens the ask dialog (see below). (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
 - When you return (terminal focus regained, or rex focus polled as a fallback) after Claude did work, a band and toast offer the briefing; set `autoPlay` to play at once.
 - If the voice is not set up, the first `/reentry` toasts "Voice not set up: run /reentry setup" once and speaks with the macOS system voice meanwhile.
+- No repeats: each briefing records what you took in of it (an item played to its end, or shown as the pane's current item for 5 seconds while the terminal has focus; the headline counts whenever an item was read). The next briefing gets those parts, plus any follow-ups you asked, as "already heard", with the row where that briefing stopped: its catch-up covers only what is new, its headline says what changed, and a question you already heard and that has not changed is a one- or two-sentence reminder. A question you never got to is still read in full.
 - Questions are read in this order: questions on an open dialog first, then the oldest carried-over ones, then newer ones, then "what happened meanwhile".
 - Carry-over: a question stays open until a LATER prompt of yours addressed it, or Claude reported it settled. If you answered a different question and moved on, it is read again with its age ("first raised three check-ins ago, still unanswered"). For each question the pane shows the full original message where it was first stated, as markdown. It is read on demand from the session transcript by the row's uuid (cached in memory, never stored); if that row cannot be found the stored excerpt is shown instead. A table too wide for the pane is shown as a list, one `Header: value` line per cell.
 
@@ -111,10 +112,15 @@ The pane body (headline, item list, the item's script and, for a question, where
 | `=` | 🔼 | faster (wraps 2× back to 1×) |
 | `o` | 📍 | scroll the transcript to where the question was first raised (questions with an origin only) |
 | `t` | 🔊 | read the original message shown for the question aloud; press again to stop (questions with text to read only) |
+| `a` | 💬 | ask the briefer: opens a dialog with two presets ("Explain the current item in more detail", "What changed since my last prompt?"); type your own question under Other |
+| `l` | | read the newest follow-up answer aloud again (shown once there is an answer) |
+| `y` | | add the newest follow-up answer to your prompt draft (shown once there is an answer) |
 | `q` | ✖ | close (Escape also closes; closing by any route stops playback) |
 | `?` | ? | toggle the help panel (keys, presets, strip, `/reentry`) |
 
 Reading the original message (`t`): the pane reads, word for word and with no model call, the message it shows under "First asked" (the transcript row, or the stored excerpt when that row cannot be found). It is read in parts of roughly 400 characters, split at paragraphs and sentence ends, at the current speed and with the same voice and fallbacks as the briefing. Fenced code blocks and tables are not read; "Code block skipped." or "Table skipped." is said in their place, and a link is read as its text (a bare URL as "link"). While it reads, the header ends with `· reading 2/7`; `n` and `p` move by part (`n` on the last part ends the reading, `p` on the first restarts it), `r` repeats the part, `s` pauses and resumes it, and `-` and `=` change the rate from where you are. `t` again, closing the pane, or changing briefing stops it. When the last part ends, the briefing is back at the same question and does not go on to the next item.
+
+Asking the briefer (`a`, 💬, `/reentry ask` for the dialog, or `/reentry ask <question>`; the field under the buttons also takes a question when you Tab or click into it). Pane hotkeys only work while the pane holds the keyboard: Claude Code gives it to the pane only while your prompt is empty (or after ctrl+x tab, or a click), so with a draft in the prompt use `/reentry ask`. The dialog is the engine's own AskUserQuestion; the plugin does not brief it as one of Claude's questions. Each ask is one model call with the same model as the briefing. It gets the conversation (the same digest as the briefing: your prompts and Claude's prose, no tool calls or output), the briefing you are viewing and the earlier follow-ups on it. The answer is shown under "Follow-ups" with what the call used (`context 52k tokens (48k cached) · 210 out`). It is read aloud (the header shows `· answer 2/3` while it reads) unless something else is playing; then the pane says "Answer ready: l reads it aloud". The conversation goes first in the prompt as its own cached block, so a second question within five minutes reads it from the prompt cache. Answers are kept on their briefing (the newest 10, 3000 characters each in the store) and count as heard for the next briefing. `y` appends the newest answer to your prompt as a note, so a decision can go back to the main session together with whatever you type there. The pane header line under the headline also shows what the briefing call itself used (`briefer context 61k tokens · 640 out`).
 
 The Button API has no tooltip prop, so the help panel is where each icon is named. n/p/r/s and the speed keys act on the viewed briefing.
 
@@ -149,7 +155,7 @@ The Button API has no tooltip prop, so the help panel is where each icon is name
 
 ## Speech pipeline and speed
 
-- Kokoro renders each item once, at 1×, into a base clip (`<id>-<n>-base-<voice>-<hash>.wav`). The other rates are ffmpeg `atempo` stretches of that clip (`<id>-<n>-x1.5-<voice>-<hash>.wav`, about 0.1 s each), cached beside it. Presets: 1, 1.25, 1.5, 1.75, 2. `=` steps up and wraps 2 → 1; `-` steps down and stops at 1. The same goes for the strip buttons and `reentry-ctl.sh faster|slower`. Changing speed restarts the current item at the new rate; the next item is prefetched (base and current-rate clip).
+- Kokoro renders each item once, at 1×, to WAV; ffmpeg encodes it to Opus at 32 kb/s in an MP4 container (`<id>-<n>-base-<voice>-<hash>.m4a`, about a tenth of the WAV) and the WAV is deleted. Opus in Ogg is not used: afplay stops it early. A WAV of the same name left by an earlier version is encoded instead of rendered again. If ffmpeg cannot encode Opus (no libopus), the WAV is kept and a toast says so once. The other rates are ffmpeg `atempo` stretches of that clip (`<id>-<n>-x1.5-<voice>-<hash>.m4a`, about 0.1 s each), cached beside it. Presets: 1, 1.25, 1.5, 1.75, 2. `=` steps up and wraps 2 → 1; `-` steps down and stops at 1. The same goes for the strip buttons and `reentry-ctl.sh faster|slower`. Changing speed restarts the current item at the new rate; the next item is prefetched (base and current-rate clip).
 - A saved speed survives a hot reload (snapped to a preset); a rate equal to the untouched default (1.5, or 1.4 from older versions) yields to the configured `speed`.
 - The rate is shown in the pane header (`… · item 2/4 · 1.5×`) and between 🔽 and 🔼, the band, and the dialog strip status line.
 - `tts/kokoro_server.py` is one persistent Kokoro process (model loaded once, about 3 s saved per clip). The mod starts it lazily with `$.process.open`, sends one JSON request line per clip (`{id, text, voice, lang, out}`), and matches the reply lines (`{id, out, seconds}` or `{id, error}`) by id. Requests go out one at a time, and one nobody needs any more (playback moved on or stopped) is never sent. The process ends with the session or a reload and is restarted on demand after a crash. If it cannot run, the one-shot `tts/synth.py` is used, and then the system voice as the last resort.
@@ -184,11 +190,11 @@ rex.bind("shift+cmd+s", "brief_stop")
 
 ## Cost
 
-One cheap model call per away-turn: the briefing is computed once when Claude goes idle while you are away (or when you run `/reentry`) and reused while the conversation has not moved on. With `haiku` that is a few cents on a long session; `sonnet` costs more. Nothing is called while you are present, and re-playing or skipping reuses the cached briefing.
+Each follow-up question is one more call over the same digest (cheaper when a second question reuses the prompt cache); the pane shows its tokens. One cheap model call per away-turn: the briefing is computed once when Claude goes idle while you are away (or when you run `/reentry`) and reused while the conversation has not moved on. With `haiku` that is a few cents on a long session; `sonnet` costs more. Nothing is called while you are present, and re-playing or skipping reuses the cached briefing.
 
 ## Privacy
 
-- Each briefing makes **one** model call (`$.model.complete`) through your own Claude Code model access, with the model you choose (`haiku` by default). The conversation text (newest first, capped by `maxDigestChars`) is sent to that model as the prompt, exactly as if you had typed it into the session. The plugin makes no other network request and talks to no server of its own; it needs no `network.hosts`.
+- Each briefing makes **one** model call (`$.model.complete`), and each follow-up question one more, through your own Claude Code model access, with the model you choose (`haiku` by default). The conversation text (newest first, capped by `maxDigestChars`) is sent to that model as the prompt, exactly as if you had typed it into the session. The plugin makes no other network request and talks to no server of its own; it needs no `network.hosts`.
 - Speech is rendered locally by Kokoro. Nothing is uploaded.
 - The only downloads are the one-time ones from `setup.sh` (PyPI, GitHub releases).
 

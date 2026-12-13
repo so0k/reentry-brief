@@ -3,14 +3,19 @@ import type { Register } from 'claude-code'
 
 import {
   PANE,
+  appendAnswerToPrompt,
+  askDraftNow,
   clearPending,
   configure,
   currentOptions,
   noteClosed,
   noteDialogClose,
   noteDialogOpen,
+  noteAskDraft,
   noteHumanPrompt,
   noteSessionState,
+  noteViewing,
+  isOwnAskOpen,
   originText,
   resetOriginCache,
   onFocus,
@@ -23,6 +28,7 @@ import type { Options } from './controller'
 import { noteSeen, resetSeen } from './origin'
 import { setupReport } from './setup'
 import { CONTROLS, CONTROL_GAP, HELP_LINES, ageText, formatRate, headerText, narrowTables, originLabel, plainText, stripPlan } from './player'
+import { usageText } from './summarize'
 import type { Status, View } from '../types'
 
 // `claude plugin validate` reads atoms only where they are declared in the file
@@ -82,6 +88,16 @@ export const register: Register = (on, options) => {
     if (arg === 'stop') {
       push({ type: 'stop' })
       return { text: 'Briefing stopped.' }
+    }
+    const ask = /^ask\b\s*([\s\S]*)$/i.exec(arg)
+    if (ask !== null) {
+      const question = (ask[1] ?? '').trim()
+      if (question === '') {
+        push({ type: 'ask-dialog' })
+        return { text: 'Opening the ask dialog...' }
+      }
+      push({ type: 'ask', question })
+      return { text: 'Asking the briefer...' }
     }
     push({ type: 'brief' })
     return { text: 'Preparing the briefing...' }
@@ -144,7 +160,8 @@ export const register: Register = (on, options) => {
   // are in the pane.
   on('ui.render', { component: 'AskUserQuestion' }, async ($, e, next) => {
     const b = await read($, briefingA)
-    if (b === null) return next(e)
+    // Our own ask-the-briefer dialog: no strip, no refresh.
+    if (b === null || isOwnAskOpen()) return next(e)
     const st = await read($, statusA)
     const view = await read($, viewA)
     const node = await next(e)
@@ -196,7 +213,7 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
     const b = await read($, briefingA)
     const st = await read($, statusA)
     if (b === null) {
@@ -211,6 +228,8 @@ export const register: Register = (on, options) => {
     }
     const view = await read($, viewA)
     const item = b.items[st.index]
+    // Read in the pane counts as heard after a dwell (help covers the briefing: nothing counts).
+    noteViewing(view.isHelp || item === undefined ? '' : b.id, st.index)
     const isPlaying = st.phase === 'playing' || st.phase === 'synthesizing'
     const header = headerText({
       viewed: view.viewed,
@@ -220,6 +239,7 @@ export const register: Register = (on, options) => {
       items: b.items.length,
       speed: st.speed,
       reading: st.reading,
+      readingWhat: st.readingWhat,
     })
     // The controls are cards (a Button holding a Box draws no brackets and keeps one
     // column at its left), so the whole row, rate included, is ~48 columns: one
@@ -254,7 +274,8 @@ export const register: Register = (on, options) => {
         <Text bold>{` ${formatRate(st.speed)}`}</Text>
         {card('faster', '\u{1f53c}', () => push({ type: 'faster' }))}
         {hasOrigin && card('origin', '\u{1f4cd}', () => scrollToOrigin($, item.originUuid, item.originPrint))}
-        {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading ? { bold: true, color: 'cyan' } : {})}
+        {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading && st.readingWhat !== 'answer' ? { bold: true, color: 'cyan' } : {})}
+        {card('ask', '\u{1f4ac}', () => push({ type: 'ask-dialog' }), st.asking ? { bold: true, color: 'cyan' } : {})}
         {card('close', '\u2716', () => push({ type: 'close' }))}
         {card('help', '?', () => push({ type: 'help' }))}
       </Box>
@@ -267,6 +288,27 @@ export const register: Register = (on, options) => {
             <Markdown key="origin-text" text={narrowTables(fullOrigin, e.props.bodyColumns)} dimColor />
           ) : (
             <Text dimColor wrap="wrap">{plainText(item.excerpt)}</Text>
+          )}
+        </Box>
+      )
+    const qas = b.qa ?? []
+    const qaNode =
+      qas.length === 0 && !st.asking ? null : (
+        <Box flexDirection="column">
+          <Text bold>Follow-ups</Text>
+          {qas.map(q => (
+            <Box flexDirection="column">
+              <Text color="cyan" wrap="wrap">{`Q: ${q.question}`}</Text>
+              <Text wrap="wrap" color={q.isError ? 'red' : undefined}>{q.answer}</Text>
+              {q.usage !== undefined && <Text dimColor>{usageText(q.usage)}</Text>}
+            </Box>
+          ))}
+          {st.asking ? <Text dimColor wrap="wrap">{`Asking: ${st.asking}...`}</Text> : null}
+          {qas.some(q => !q.isError) && (
+            <Box gap={2}>
+              <Button key="qa-listen" hotkey="l" label="read the last answer aloud" plain onPress={() => push({ type: 'listen' })} />
+              <Button key="qa-note" hotkey="y" label="add it to your prompt" plain onPress={() => appendAnswerToPrompt($)} />
+            </Box>
           )}
         </Box>
       )
@@ -288,6 +330,7 @@ export const register: Register = (on, options) => {
             <Text dimColor>
               {st.phase}
               {b.isFallback ? ' - summary unavailable' : ''}
+              {b.usage !== undefined ? ` \u00b7 briefer ${usageText(b.usage)}` : ''}
             </Text>
             {b.items.map((it, i) => (
               <Text bold={i === st.index} dimColor={i !== st.index}>
@@ -302,12 +345,24 @@ export const register: Register = (on, options) => {
             )}
             {item !== undefined && <Text wrap="wrap">{item.script}</Text>}
             {originNode}
+            {qaNode}
             {st.message !== '' && <Text color="red">{st.message}</Text>}
           </Box>
         )}
         <Box key="controls" flexDirection="column">
           <Box justifyContent="center"><Text bold wrap="truncate">{header}</Text></Box>
           {controls}
+          <Input
+            key="ask"
+            placeholder="Type a question here (Tab), or a for the ask dialog"
+            submitLabel="ask"
+            value={askDraftNow()}
+            onInput={v => noteAskDraft(v)}
+            onSubmit={v => {
+              noteAskDraft('')
+              push({ type: 'ask', question: v })
+            }}
+          />
         </Box>
       </Box>
     )

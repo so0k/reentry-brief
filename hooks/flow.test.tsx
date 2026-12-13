@@ -222,9 +222,14 @@ test('/reentry summarizes, synthesizes with the python helper and plays', async 
   expect(sent.voice).toBe('am_michael')
   // Kokoro always renders at 1x; the 1.5x preset is an ffmpeg stretch of that base clip
   expect(sent.speed).toBe(1)
-  const stretch = r.argvs.find(a => a[0]?.endsWith('ffmpeg')) ?? []
-  expect(stretch).toContain('atempo=1.5')
-  expect(stretch[stretch.length - 1]).toMatch(/-x1\.5-am_michael-[a-z0-9]+\.wav\.part$/)
+  // Kokoro's WAV is encoded to Opus in MP4 first; the stretch writes Opus too
+  const encode = r.argvs.find(a => a[0]?.endsWith('ffmpeg') && !a.some(x => x.startsWith('atempo'))) ?? []
+  expect(encode).toContain('libopus')
+  expect(encode[encode.indexOf('-i') + 1]).toMatch(/-0-base-am_michael-[a-z0-9]+\.wav$/)
+  expect(encode[encode.length - 1]).toMatch(/-0-base-am_michael-[a-z0-9]+\.m4a\.part$/)
+  const stretch = r.argvs.find(a => a[0]?.endsWith('ffmpeg') && a.includes('atempo=1.5')) ?? []
+  expect(stretch).toContain('libopus')
+  expect(stretch[stretch.length - 1]).toMatch(/-x1\.5-am_michael-[a-z0-9]+\.m4a\.part$/)
   expect(sent.text).toContain('One decision is waiting')
 
   const ui = await $.ui.mount({ ...PANE })
@@ -575,7 +580,8 @@ test('the persistent server renders at 1x by id; ffmpeg stretches; no one-shot s
   expect(first.voice).toBe('am_michael')
   expect(first.out).toMatch(/-0-base-am_michael-/)
   expect(r.argvs.some(a => a[1]?.endsWith('synth.py'))).toBe(false)
-  expect(r.argvs.filter(a => a[0]?.endsWith('ffmpeg')).length).toBe(3)
+  // per item: one Opus encode of Kokoro's WAV, one stretch to 1.5x
+  expect(r.argvs.filter(a => a[0]?.endsWith('ffmpeg')).length).toBe(6)
 })
 
 test('a failing ffmpeg plays the base clip and toasts once', async ($, on) => {
@@ -720,7 +726,10 @@ test('the controls are the last children of the pane tree and the button row fit
   expect(prev.props?.overflowY).toBe('scroll')
   expect(last.props?.key).toBe('controls')
   const lastKids = (last.children ?? []) as PaneNode[]
-  const row = lastKids[lastKids.length - 1] as PaneNode
+  // the ask field is the very last; the button row right above it
+  expect((lastKids[lastKids.length - 1] as PaneNode).type).toBe('Input')
+  expect((lastKids[lastKids.length - 1] as PaneNode).props?.key).toBe('ask')
+  const row = lastKids[lastKids.length - 2] as PaneNode
   const buttons = ((row.children ?? []) as PaneNode[]).filter(c => c.type === 'Button')
   expect(buttons.map(b => b.props?.key)).toEqual(CONTROLS.map(c => c.key))
   expect(buttons.map(b => b.props?.hotkey)).toEqual(CONTROLS.map(c => c.hotkey))
@@ -1229,5 +1238,40 @@ test('a table wider than the pane is drawn as a list, one that fits stays a tabl
   expect(text).toContain('**Kept**  \n**Text:** long cell')
   expect(text).not.toContain('| **Kept** |')
   expect(text).toContain(small)
+  await ui.unmount()
+})
+
+test('an asked question is answered, kept on the briefing and read aloud', async ($, on) => {
+  mock.clock(on)
+  const r = rig(on, { seed: { 'history:sess-1': [questionBriefing('a9', 'x')] }, transcript: [userRow('u1', 'hi'), claudeRow('a9', 'yo')].join('\n'), summary: 'Opus is an audio codec.' })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run({ command: 'reentry', args: 'ask what is opus' } as Parameters<typeof $.command.run>[0])
+  await until(() => r.played.length + r.speaks.length >= 1)
+  const ui = await $.ui.mount({ ...PANE })
+  await waitFor(() => hasText(ui, /Q: what is opus/))
+  expect(await hasText(ui, /Opus is an audio codec\./)).toBe(true)
+  expect(((r.mem['history:sess-1'] as { qa?: { question: string }[] }[])[0]?.qa ?? [])[0]?.question).toBe('what is opus')
+  await ui.unmount()
+})
+
+test('a opens the ask dialog; the typed question is answered; l reads the answer again', async ($, on) => {
+  mock.clock(on)
+  const r = rig(on, { seed: { 'history:sess-1': [questionBriefing('a9', 'x')] }, transcript: [userRow('u1', 'hi'), claudeRow('a9', 'yo')].join('\n'), summary: 'Opus is an audio codec.' })
+  const asked: string[] = []
+  on('tool.call', { tool: 'AskUserQuestion' }, (_, e) => {
+    asked.push(JSON.stringify(e).slice(0, 200))
+    return { result: { answers: { 'What do you want to ask the briefer about this session?': 'what is opus' } } } as never
+  })
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  const ui = await $.ui.mount({ ...PANE })
+  await waitFor(() => hasText(ui, /Seed headline 1/))
+  await ui.press({ key: 'ask' })
+  await waitFor(() => hasText(ui, /Q: what is opus/))
+  expect(asked.length).toBe(1)
+  await until(() => r.played.length + r.speaks.length >= 1)
+  const before = r.played.length + r.speaks.length
+  await ui.press({ key: 'qa-listen' })
+  await until(() => r.played.length + r.speaks.length > before)
+  expect(r.played.length + r.speaks.length).toBeGreaterThan(before)
   await ui.unmount()
 })

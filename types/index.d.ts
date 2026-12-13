@@ -32,6 +32,34 @@ export type Briefing = {
   questionCount: number
   hasUpdates: boolean
   isFallback: boolean
+  /**
+   * Item indexes the user took in: played to the end, or shown as the pane's current
+   * item for HEARD_DWELL_MS. Absent on briefings stored before 0.7.0.
+   */
+  heard?: number[]
+  /** Tokens the summarizer call used (absent on a fallback and before 0.7.0). */
+  usage?: Usage
+  /** Follow-up questions asked about this briefing, oldest first. */
+  qa?: QA[]
+}
+
+/** Token counts of one model call (the API's four counts). */
+export type Usage = {
+  input_tokens: number
+  output_tokens: number
+  cache_read_input_tokens: number
+  cache_creation_input_tokens: number
+}
+
+/** One follow-up question to the briefer and its answer. */
+export type QA = {
+  question: string
+  answer: string
+  /** Epoch ms the answer arrived. */
+  at: number
+  usage?: Usage
+  /** The model gave no usable answer: `answer` says why. */
+  isError?: boolean
 }
 
 export type Phase =
@@ -58,6 +86,10 @@ export type Status = {
    * question. Absent or null otherwise.
    */
   reading?: { part: number; parts: number } | null
+  /** What is read aloud while `reading` is set: the question's message or a briefer answer. */
+  readingWhat?: 'origin' | 'answer' | null
+  /** The follow-up question being answered right now ('' or absent when none). */
+  asking?: string | null
 }
 
 export type DialogQuestion = {

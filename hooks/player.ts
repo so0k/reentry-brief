@@ -134,10 +134,29 @@ export function hashText(text: string): string {
 
 const safeVoiceOf = (voice: string): string => voice.replace(/[^A-Za-z0-9_-]/g, '')
 
-/** Kokoro's 1x render of an item (shared by every rate). */
-export function baseClipPath(dir: string, briefingId: string, index: number, voice: string, script: string): string {
-  return `${dir}/clips/${briefingId}-${index}-base-${safeVoiceOf(voice)}-${hashText(script)}.wav`
+/**
+ * Clips are Opus in an MP4 container (`.m4a`): about a tenth of the WAV Kokoro writes,
+ * and afplay plays it whole (Opus in Ogg it cuts short). WAV stays the fallback when
+ * ffmpeg cannot encode.
+ */
+export type ClipExt = 'm4a' | 'wav'
+
+/** Kokoro's 1x render of an item (shared by every rate). `ext` wav: Kokoro's own output, or the fallback. */
+export function baseClipPath(dir: string, briefingId: string, index: number, voice: string, script: string, ext: ClipExt = 'm4a'): string {
+  return `${dir}/clips/${briefingId}-${index}-base-${safeVoiceOf(voice)}-${hashText(script)}.${ext}`
 }
+
+/** The MIME type to play a clip file with. */
+export const mimeOf = (path: string): string => (path.endsWith('.m4a') ? 'audio/mp4' : 'audio/wav')
+
+/** ffmpeg output options for a clip: Opus at 32 kb/s in MP4, or WAV. */
+const outArgs = (ext: ClipExt): string[] =>
+  ext === 'm4a' ? ['-c:a', 'libopus', '-b:a', '32k', '-f', 'mp4'] : ['-f', 'wav']
+
+/** ffmpeg argv that encodes Kokoro's WAV `input` to an Opus `.m4a` at `out` (format forced: `out` may end in .part). */
+export const encodeArgv = (ffmpeg: string, input: string, out: string): string[] => [
+  ffmpeg, '-loglevel', 'error', '-y', '-i', input, ...outArgs('m4a'), out,
+]
 
 /** The time-stretched clip for a preset (rate 1 is the base clip itself). */
 export function clipPath(
@@ -147,14 +166,15 @@ export function clipPath(
   rate: number,
   voice: string,
   script: string,
+  ext: ClipExt = 'm4a',
 ): string {
-  if (rate === 1) return baseClipPath(dir, briefingId, index, voice, script)
-  return `${dir}/clips/${briefingId}-${index}-x${rate}-${safeVoiceOf(voice)}-${hashText(script)}.wav`
+  if (rate === 1) return baseClipPath(dir, briefingId, index, voice, script, ext)
+  return `${dir}/clips/${briefingId}-${index}-x${rate}-${safeVoiceOf(voice)}-${hashText(script)}.${ext}`
 }
 
 /** ffmpeg argv that stretches `input` to `rate` into `out` (format forced: `out` may end in .part). */
-export const stretchArgv = (ffmpeg: string, input: string, rate: number, out: string): string[] => [
-  ffmpeg, '-loglevel', 'error', '-y', '-i', input, '-filter:a', `atempo=${rate}`, '-f', 'wav', out,
+export const stretchArgv = (ffmpeg: string, input: string, rate: number, out: string, ext: ClipExt = 'm4a'): string[] => [
+  ffmpeg, '-loglevel', 'error', '-y', '-i', input, '-filter:a', `atempo=${rate}`, ...outArgs(ext), out,
 ]
 
 /** Seconds to rewind on a speed change or resume, so no word is lost. */
@@ -358,6 +378,7 @@ export const CONTROLS: readonly { key: string; hotkey: string; label: string }[]
   { key: 'faster', hotkey: '=', label: '\u{1f53c}' },
   { key: 'origin', hotkey: 'o', label: '\u{1f4cd}' },
   { key: 'read', hotkey: 't', label: '\u{1f50a}' },
+  { key: 'ask', hotkey: 'a', label: '\u{1f4ac}' },
   { key: 'close', hotkey: 'q', label: '\u2716' },
   { key: 'help', hotkey: '?', label: '?' },
 ]
@@ -541,11 +562,11 @@ export function speechParts(md: string): string[] {
 }
 
 /** The briefing the player runs to read item `index`: one item per part, an id of its own (clips start with `<id>-`). */
-export function readingBriefing(b: Briefing, index: number, parts: readonly string[]): Briefing {
+export function readingBriefing(b: Briefing, index: number, parts: readonly string[], suffix = `t${index}`): Briefing {
   const item = b.items[index] as Item
   return {
     ...b,
-    id: `${b.id}-t${index}`,
+    id: `${b.id}-${suffix}`,
     items: parts.map((script, n) => ({ ...item, title: `${item.title} (part ${n + 1})`, script, excerpt: '' })),
   }
 }
@@ -619,11 +640,32 @@ export function pushHistory(list: readonly Briefing[], b: Briefing): { list: Bri
   return { list: kept.slice(over), dropped: [...dropped, ...kept.slice(0, over)] }
 }
 
+/** An item counts as read once it has been the pane's current item this long. */
+export const HEARD_DWELL_MS = 5000
+
+/** The list with `indexes` added to the heard items of briefing `id` (the same list when nothing changes). */
+export function addHeard(list: readonly Briefing[], id: string, indexes: readonly number[]): Briefing[] {
+  let isChanged = false
+  const out = list.map(b => {
+    if (b.id !== id) return b
+    const have = new Set(b.heard ?? [])
+    const add = indexes.filter(i => Number.isInteger(i) && i >= 0 && i < b.items.length && !have.has(i))
+    if (add.length === 0) return b
+    isChanged = true
+    return { ...b, heard: [...have, ...add].sort((x, y) => x - y) }
+  })
+  return isChanged ? out : (list as Briefing[])
+}
+
 /** Compact form kept in the store: no audio ever, excerpts capped. */
 export const compactBriefing = (b: Briefing): Briefing => ({
   ...b,
   items: b.items.map(it => ({ ...it, excerpt: it.excerpt.slice(0, STORED_EXCERPT_CHARS) })),
+  ...(b.qa ? { qa: b.qa.map(q => ({ ...q, answer: q.answer.slice(0, STORED_ANSWER_CHARS) })) } : {}),
 })
+
+/** Follow-up answers are capped too when stored. */
+export const STORED_ANSWER_CHARS = 3000
 
 /** A stored value read back as a history list (junk entries dropped, capped). */
 export function parseHistory(raw: unknown): Briefing[] {
@@ -638,7 +680,7 @@ export function parseHistory(raw: unknown): Briefing[] {
 
 /** Files in the clips dir that belong to any of the briefing ids (base and x<rate> variants). */
 export function clipsToPrune(names: readonly string[], ids: readonly string[]): string[] {
-  return names.filter(n => ids.some(id => id !== '' && n.startsWith(`${id}-`) && n.endsWith('.wav')))
+  return names.filter(n => ids.some(id => id !== '' && n.startsWith(`${id}-`) && /\.(wav|m4a)$/.test(n)))
 }
 
 /** Clips older than this are deleted when a session starts, whichever session made them. */
@@ -650,7 +692,7 @@ export const oldClips = (
   now: number,
 ): string[] =>
   entries
-    .filter(e => e.kind === 'file' && /\.(wav|part)$/.test(e.name) && now - e.mtimeMs > CLIP_MAX_AGE_MS)
+    .filter(e => e.kind === 'file' && /\.(wav|m4a|part)$/.test(e.name) && now - e.mtimeMs > CLIP_MAX_AGE_MS)
     .map(e => e.name)
 
 /** `[` older / `]` newer: the viewed index after a step, held inside 0..count-1. */
@@ -671,14 +713,15 @@ export type HeaderInput = {
   index: number
   items: number
   speed: number
-  /** Set while the original message is being read aloud (`t`). */
+  /** Set while the original message (`t`) or a briefer answer is being read aloud. */
   reading?: { part: number; parts: number } | null
+  readingWhat?: 'origin' | 'answer' | null
 }
 
 /** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼); "· reading 2/7" while reading. */
 export const headerText = (h: HeaderInput): string =>
   `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 item ${h.index + 1}/${h.items}` +
-  (h.reading ? ` \u00b7 reading ${h.reading.part}/${h.reading.parts}` : '')
+  (h.reading ? ` \u00b7 ${h.readingWhat === 'answer' ? 'answer' : 'reading'} ${h.reading.part}/${h.reading.parts}` : '')
 
 /** The help panel, one string per line (kept short: the pane is narrow). */
 export const HELP_LINES: readonly string[] = [
@@ -690,6 +733,10 @@ export const HELP_LINES: readonly string[] = [
   'o \u{1f4cd} scroll to where it was raised',
   't \u{1f50a} read that message aloud (t again stops)',
   'While reading, n/p move by part, r repeats one.',
+  'a \u{1f4ac} ask the briefer (a dialog; type under',
+  '  Other). The answer is shown and read aloud.',
+  'l read the last answer aloud again',
+  'y append the last answer to your prompt',
   'q \u2716 close (Esc closes too)     ? this help',
   'Above a question dialog the strip is click-only.',
   '/reentry or ctrl+x v starts a briefing.',
