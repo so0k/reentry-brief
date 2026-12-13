@@ -125,8 +125,9 @@ test('oldClips: only clip files past the age limit', () => {
   const f = (name: string, age: number, kind = 'file') => ({ name, kind, mtimeMs: now - age })
   expect(
     oldClips(
-      [f('a.wav', CLIP_MAX_AGE_MS + 1), f('b.wav', CLIP_MAX_AGE_MS), f('c.wav.part', CLIP_MAX_AGE_MS * 2), f('notes.txt', CLIP_MAX_AGE_MS * 2), f('d.wav', CLIP_MAX_AGE_MS * 2, 'dir')],
+      [f('a.wav', CLIP_MAX_AGE_MS + 1), f('b.wav', CLIP_MAX_AGE_MS), f('c.wav.part', CLIP_MAX_AGE_MS * 2), f('notes.txt', CLIP_MAX_AGE_MS * 2), f('d.wav', CLIP_MAX_AGE_MS * 2, 'dir'),
+        f('e.m4a', CLIP_MAX_AGE_MS + 1), f('g.m4a', CLIP_MAX_AGE_MS), f('h.m4a.part', CLIP_MAX_AGE_MS * 2), f('i.m4a', CLIP_MAX_AGE_MS * 2, 'dir')],
       now,
     ),
-  ).toEqual(['a.wav', 'c.wav.part'])
+  ).toEqual(['a.wav', 'c.wav.part', 'e.m4a', 'h.m4a.part'])
 })
