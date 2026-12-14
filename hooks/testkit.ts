@@ -122,6 +122,8 @@ export type Rig = {
   renamed: string[][]
   /** Text of each ui.toast. */
   toasts: string[]
+  /** Each ui.open the plugin made (its args). */
+  opened: unknown[]
   /** Each prompt.fill the plugin made. */
   fills: { text: string; mode: string }[]
   /** `e.element` of each ui.press on a plugin's element (the chain passes through). */
@@ -173,12 +175,21 @@ export type Opts = {
 
 /** Stubs everything beneath the plugin; returns what the stubs saw. */
 export function rig(on: On, o: Opts = {}): Rig {
-  const r: Rig = { prompts: [], stdins: [], played: [], mimes: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], fills: [], presses: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: Object.keys(o.clips ?? {}), written: new Set() }
+  const r: Rig = { prompts: [], stdins: [], played: [], mimes: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], opened: [], fills: [], presses: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: Object.keys(o.clips ?? {}), written: new Set() }
   const cur = (): string => o.transcript ?? TRANSCRIPT
   on('command.register', () => ({ value: { command: 'reentry' } }))
-  on('ui.open', () => ({ value: { isPlaced: true } }))
-  on('ui.close', () => ({ value: undefined }))
-  on('ui.panes', () => ({ value: [] }))
+  // The open panes: ui.open adds one, ui.close (the plugin's own close) removes it.
+  const panes = new Set<string>()
+  on('ui.open', (_, e) => {
+    r.opened.push(e)
+    panes.add(String((e as { id?: unknown }).id))
+    return { value: { isPlaced: true } }
+  })
+  on('ui.close', (_, e) => {
+    panes.delete(String((e as { id?: unknown }).id))
+    return { value: undefined }
+  })
+  on('ui.panes', () => ({ value: [...panes].map(id => ({ id })) as never }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('session.id', () => ({ value: 'sess-1' }))
   on('session.info', () => ({

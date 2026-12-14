@@ -4,18 +4,21 @@ import type { Register } from 'claude-code'
 import {
   PANE,
   appendAnswerToPrompt,
-  askDraftNow,
+  briefPlan,
+  briefPlanText,
   clearPending,
   configure,
   currentOptions,
   noteClosed,
   noteDialogClose,
   noteDialogOpen,
-  noteAskDraft,
   noteHumanPrompt,
+  notePaneDrawn,
+  notePromptText,
   noteSessionState,
   noteViewing,
   isOwnAskOpen,
+  newestBriefing,
   originText,
   resetOriginCache,
   onFocus,
@@ -32,6 +35,8 @@ import {
   CONTROL_GAP,
   HELP_LINES,
   ageText,
+  followUpAt,
+  formatClock,
   formatRate,
   hasOrigin,
   hasReadableText,
@@ -95,6 +100,22 @@ export const register: Register = (on, options) => {
     return next(e)
   }).catch(($, e, next) => next(e))
 
+  // The docked pane shrinks as the prompt grows, and the engine does not draw it again for
+  // that: when the prompt's row count may have changed, notePromptText redraws the pane.
+  // Typing reaches plugins as prompt.edit (prompt.change fires only for changes no edit
+  // carried: a clear or submit, a recalled history entry, a fill), so both are observed.
+  // Both observe only and pass on unchanged.
+  on('prompt.change', ($, e, next) => {
+    notePromptText($, e.text)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('prompt.edit', async ($, e, next) => {
+    const box = await next(e)
+    notePromptText($, box.text)
+    return box
+  }).catch(($, e, next) => next(e))
+
   on('command.run', { command: 'reentry' }, async ($, e) => {
     const arg = (e.args ?? '').trim()
     if (arg === 'setup') return { text: await setupReport($, currentOptions()) }
@@ -104,6 +125,12 @@ export const register: Register = (on, options) => {
     if (arg === 'stop') {
       push({ type: 'stop' })
       return { text: 'Briefing stopped.' }
+    }
+    if (arg === 'show' || arg === 'open') {
+      const newest = await newestBriefing($)
+      if (newest === null) return { text: 'No briefing yet: run /reentry.' }
+      push({ type: 'show' })
+      return { text: `Showing the ${formatClock(newest.createdAt)} briefing (no new briefing written, nothing played).` }
     }
     const ask = /^ask\b\s*([\s\S]*)$/i.exec(arg)
     if (ask !== null) {
@@ -115,8 +142,10 @@ export const register: Register = (on, options) => {
       push({ type: 'ask', question })
       return { text: 'Asking the briefer...' }
     }
-    push({ type: 'brief' })
-    return { text: 'Preparing the briefing...' }
+    // Decided here as the driver will (no model call), so the answer says what happens.
+    const plan = await briefPlan($)
+    push({ type: 'brief', isForced: plan.reuse === null })
+    return { text: briefPlanText(plan) }
   })
 
   // The dialog's questions are recorded (sync, fast) and the call always continues.
@@ -194,16 +223,18 @@ export const register: Register = (on, options) => {
       )
     }
     const item = b.items[st.index]
-    if (item === undefined) return node
+    const followUp = followUpAt(b, st.index)
+    if (item === undefined && followUp === undefined) return node
     const plan = stripPlan({
       phase: st.phase,
       index: st.index,
-      count: b.items.length,
+      // positions: the items, then the follow-ups
+      count: b.items.length + (b.qa?.length ?? 0),
       speed: st.speed,
-      title: item.title,
+      title: item?.title ?? `Q: ${followUp?.question ?? ''}`,
       isQuestion: isQuestionItem(item),
       hasOrigin: hasOrigin(item),
-      age: ageText(item.checkInsWaiting),
+      age: ageText(item?.checkInsWaiting ?? 0),
     })
     return (
       <Box flexDirection="column">
@@ -226,7 +257,8 @@ export const register: Register = (on, options) => {
   })
 
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const { Box, Button, Input, Markdown, Text } = $.ui.resolve(e)
+    const { Box, Button, Markdown, Text } = $.ui.resolve(e)
+    notePaneDrawn(e.viewport?.columns)
     const b = await read($, briefingA)
     const st = await read($, statusA)
     if (b === null) {
@@ -241,7 +273,10 @@ export const register: Register = (on, options) => {
     }
     const view = await read($, viewA)
     const item = b.items[st.index]
-    // Read in the pane counts as heard after a dwell (help covers the briefing: nothing counts).
+    // On a follow-up position (past the items): that question and answer.
+    const followUp = followUpAt(b, st.index)
+    // Read in the pane counts as heard after a dwell (help covers the briefing: nothing
+    // counts; a follow-up position is no item and never counts).
     noteViewing(view.isHelp || item === undefined ? '' : b.id, st.index)
     const isPlaying = isActivePhase(st.phase)
     const header = headerText(paneHeader(view, b, st))
@@ -276,7 +311,7 @@ export const register: Register = (on, options) => {
         <Text bold>{` ${formatRate(st.speed)}`}</Text>
         {card('faster', '\u{1f53c}', () => push({ type: 'faster' }))}
         {hasOrigin(item) && card('origin', '\u{1f4cd}', () => scrollToOrigin($, item.originUuid, item.originPrint))}
-        {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading && st.readingWhat !== 'answer' ? { bold: true, color: 'cyan' } : {})}
+        {hasText && card('read', '\u{1f50a}', () => push({ type: 'read' }), st.reading ? { bold: true, color: 'cyan' } : {})}
         {card('ask', '\u{1f4ac}', () => push({ type: 'ask-dialog' }), st.asking ? { bold: true, color: 'cyan' } : {})}
         {card('close', '\u2716', () => push({ type: 'close' }))}
         {card('help', '?', () => push({ type: 'help' }))}
@@ -294,21 +329,24 @@ export const register: Register = (on, options) => {
         </Box>
       )
     const qas = b.qa ?? []
+    // Follow-ups are positions after the brief's items (n/p reach them): listed as Q1..Qk
+    // under the items, the current one marked; its question and answer are the body.
+    const followUpNode =
+      followUp === undefined ? null : (
+        <Box flexDirection="column">
+          <Text bold>{`Follow-up ${st.index - b.items.length + 1}/${qas.length}`}</Text>
+          <Text color="cyan" wrap="wrap">{`Q: ${followUp.question}`}</Text>
+          <Text wrap="wrap" color={followUp.isError ? 'red' : undefined}>{followUp.answer}</Text>
+          {followUp.usage !== undefined && <Text dimColor>{usageText(followUp.usage)}</Text>}
+        </Box>
+      )
     const qaNode =
       qas.length === 0 && !st.asking ? null : (
         <Box flexDirection="column">
-          <Text bold>Follow-ups</Text>
-          {qas.map(q => (
-            <Box flexDirection="column">
-              <Text color="cyan" wrap="wrap">{`Q: ${q.question}`}</Text>
-              <Text wrap="wrap" color={q.isError ? 'red' : undefined}>{q.answer}</Text>
-              {q.usage !== undefined && <Text dimColor>{usageText(q.usage)}</Text>}
-            </Box>
-          ))}
           {st.asking ? <Text dimColor wrap="wrap">{`Asking: ${st.asking}...`}</Text> : null}
           {qas.some(q => !q.isError) && (
             <Box gap={2}>
-              <Button key="qa-listen" hotkey="l" label="read the last answer aloud" plain onPress={() => push({ type: 'listen' })} />
+              <Button key="qa-listen" hotkey="l" label={followUp !== undefined ? 'read this answer aloud' : 'read the last answer aloud'} plain onPress={() => push({ type: 'listen' })} />
               <Button key="qa-note" hotkey="y" label="add it to your prompt" plain onPress={() => appendAnswerToPrompt($)} />
             </Box>
           )}
@@ -335,6 +373,15 @@ export const register: Register = (on, options) => {
             {it.title}
           </Text>
         ))}
+        {qas.map((q, n) => {
+          const isHere = b.items.length + n === st.index
+          return (
+            <Text bold={isHere} dimColor={!isHere} wrap="truncate">
+              {isHere ? '> ' : '  '}
+              {`Q${n + 1}. ${q.question}`}
+            </Text>
+          )
+        })}
         {isQuestionItem(item) && (
           <Text color="yellow">
             {`${ageText(item.checkInsWaiting)}${item.isInDialog ? ' - on screen now' : ''}`}
@@ -342,6 +389,7 @@ export const register: Register = (on, options) => {
         )}
         {item !== undefined && <Text wrap="wrap">{item.script}</Text>}
         {originNode}
+        {followUpNode}
         {qaNode}
         {st.message !== '' && <Text color="red">{st.message}</Text>}
       </Box>
@@ -355,17 +403,6 @@ export const register: Register = (on, options) => {
         <Box key="controls" flexDirection="column">
           <Box justifyContent="center"><Text bold wrap="truncate">{header}</Text></Box>
           {controls}
-          <Input
-            key="ask"
-            placeholder="Type a question here (Tab), or a for the ask dialog"
-            submitLabel="ask"
-            value={askDraftNow()}
-            onInput={v => noteAskDraft(v)}
-            onSubmit={v => {
-              noteAskDraft('')
-              push({ type: 'ask', question: v })
-            }}
-          />
         </Box>
       </Box>
     )

@@ -73,7 +73,10 @@ export type Phase =
 
 export type Status = {
   phase: Phase
-  /** Index of the current item in the briefing. */
+  /**
+   * The current position: 0..items-1 a brief item, items..items+qa-1 a follow-up answer
+   * (b.qa, oldest first). n/p go round both (see ringNext in hooks/player.ts).
+   */
   index: number
   /** Playback rate: one of the presets 1, 1.25, 1.5, 1.75, 2. */
   speed: number
@@ -86,8 +89,11 @@ export type Status = {
    * question. Absent or null otherwise.
    */
   reading?: { part: number; parts: number } | null
-  /** What is read aloud while `reading` is set: the question's message or a briefer answer. */
-  readingWhat?: 'origin' | 'answer' | null
+  /**
+   * On a follow-up position: the part of its answer (0-based) playing or paused in. A long
+   * answer is played in parts; n/p never step through them. Absent or null otherwise.
+   */
+  part?: number | null
   /** The follow-up question being answered right now ('' or absent when none). */
   asking?: string | null
 }
@@ -132,7 +138,6 @@ declare module 'claude-code' {
       view: Shaped<View>
       status: Shaped<Status>
       pending: Shaped<Pending | null>
-      dialog: Shaped<Dialog | null>
     }
   }
 }

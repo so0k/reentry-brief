@@ -61,11 +61,12 @@ test('heard by dwell: an item shown 5 s (playback not finishing) is stored as he
   await ui.unmount()
 })
 
-test('heard by dwell on item 1: the headline only (stored as [0, 0] today: a duplicate, so the set is pinned)', async ($, on) => {
+// Changed on purpose (0.7.x): 0.7.0 stored [0, 0] here (a duplicate); addHeard dedupes now.
+test('heard by dwell on item 1: the headline only, stored once', async ($, on) => {
   const { clock, r, ui } = await seeded($, on, [seedBriefing(1, 0)], { holdPlay: true, transcript: T9 })
   await clock.advance(5000)
   await waitFor(() => heardOf(r) !== undefined, 'heard to be stored', { r, ui })
-  expect([...new Set(heardOf(r))]).toEqual([0])
+  expect(heardOf(r)).toEqual([0])
   await ui.unmount()
 })
 
@@ -115,7 +116,7 @@ test('heard by dwell: nothing is marked while the terminal is blurred (rex focus
 
 test('heard by dwell: the same steps with the terminal focused do mark (control for the blurred case)', async ($, on) => {
   const r = await dwellWithRex($, on, true)
-  expect([...new Set(heardOf(r))]).toEqual([0])
+  expect(heardOf(r)).toEqual([0])
 })
 
 // ---- b. heard by playing --------------------------------------------------------------------
@@ -167,14 +168,18 @@ test('heard by playing: reading a question\'s message (t) marks nothing; the rea
   await ui.unmount()
 })
 
+// Changed on purpose (0.7.x): an answer is a follow-up position (header "follow-up 1/1"), not a reading ("answer 1/1").
 test('heard by playing: reading an answer (l) marks nothing', async ($, on) => {
   const { r, ui, at } = await seeded($, on, [ANSWERED], { holdPlay: true, transcript: T9 })
   await ui.press({ key: 'qa-listen' })
-  await at(/answer 1\/1/)
+  await at(/follow-up 1\/1$/)
+  await at(/^playing/)
   r.releases[0]?.()
-  await paneHides(ui, /answer 1\/1/, r)
+  await at(/^ready/)
   await settle()
   expect(heardOf(r)).toBeUndefined()
+  // it ends on the follow-up, not on to item 1
+  expect(await hasText(ui, /follow-up 1\/1$/)).toBe(true)
   await ui.unmount()
 })
 
@@ -240,13 +245,13 @@ test('ask, idle: one call with conversation, briefing and question; the QA is st
   expect(qa.length).toBe(1)
   expect(qa[0]).toMatchObject({ question: 'what is opus', answer: 'Opus is an audio codec.', usage: USAGE })
   expect(qa[0]?.isError).toBeUndefined()
-  await at(/item 1\/3 · answer 1\/1/)
+  // Changed on purpose (0.7.x): the answer is follow-up position 1 (after the three items),
+  // moved to and read; 0.7.0 read it in reading mode on item 1 ("item 1/3 · answer 1/1").
+  await at(/· follow-up 1\/1$/)
   await at(/^Opus is an audio codec\.$/)
-  // the read card (🔊) is for the question's own message: not lit while an answer is read
-  const card = await ui.find({ type: 'Text', text: /^\u{1f50a}$/u })
-  expect(card).toBeDefined()
-  expect(card?.props.bold).toBeUndefined()
-  expect(card?.props.color).toBeUndefined()
+  await at(/^> Q1\. what is opus$/)
+  // the read card (🔊) is for a question's own message: a follow-up position has none
+  expect(await ui.find({ type: 'Text', text: /^\u{1f50a}$/u })).toBeUndefined()
   await ui.unmount()
 })
 
@@ -267,11 +272,13 @@ test('ask while playing: the answer is shown, not read; playback goes on untouch
   await ui.press({ key: 'toggle' })
   await waitFor(() => r.played.length === 1, 'item 1 to play', { r, ui })
   await at(/^playing/)
-  await ui.input({ key: 'ask', text: 'what is opus' })
-  await at(/^Q: what is opus$/)
-  await at(/^Opus is an audio codec\.$/)
+  // Changed on purpose (0.7.x): the pane's text box is gone (asked with /reentry ask), and
+  // an answer that arrives while something plays is listed as Q1, its text shown once you go there.
+  await reentry($, 'ask what is opus')
   await at(/^Answer ready: l reads it aloud\.$/)
+  await at(/^  Q1\. what is opus$/)
   await settle()
+  expect(await hasText(ui, /^Opus is an audio codec\.$/)).toBe(false)
   expect(r.played.length).toBe(1)
   expect(await hasText(ui, /^Briefing 1\/1 · \d\d:\d\d · item 1\/2$/)).toBe(true)
   expect(await hasText(ui, /^playing/)).toBe(true)
@@ -315,11 +322,12 @@ test('l reads the newest answer (again while it plays), never fills the prompt',
   const { r, ui, at } = await seeded($, on, [ANSWERED], { holdPlay: true, transcript: T9 })
   await ui.press({ key: 'qa-listen' })
   await waitFor(() => r.played.length === 1, 'the answer to play', { r, ui })
-  await at(/item 1\/2 · answer 1\/1/)
+  // Changed on purpose (0.7.x): l goes to the follow-up position ("follow-up 1/1"), not reading mode on item 1.
+  await at(/· follow-up 1\/1$/)
   expect(r.presses).toEqual(['qa-listen'])
   await ui.press({ key: 'qa-listen' })
   await waitFor(() => r.played.length === 2, 'the answer to play again', { r, ui })
-  await at(/answer 1\/1/)
+  await at(/follow-up 1\/1$/)
   await settle()
   expect(r.fills).toEqual([])
   expect(r.presses).toEqual(['qa-listen', 'qa-listen'])
@@ -336,7 +344,7 @@ test('y appends exactly the newest answer to the prompt as a note; playback is u
   expect(r.fills).toEqual([{ text: NOTE, mode: 'append' }])
   expect(r.toasts).toEqual(['Answer added to your prompt.'])
   expect(r.played.length).toBe(1)
-  expect(await hasText(ui, /answer 1\/1/)).toBe(true)
+  expect(await hasText(ui, /follow-up 1\/1$/)).toBe(true)
   await ui.unmount()
 })
 

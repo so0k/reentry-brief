@@ -55,7 +55,8 @@ test('/reentry summarizes, synthesizes with the python helper and plays', async 
   const r = rig(on)
   await start($)
   const ran = await reentry($)
-  expect(JSON.stringify(ran)).toContain('Preparing the briefing...')
+  // nothing stored yet: a new briefing is written (0.7.0 said 'Preparing the briefing...' whatever happened)
+  expect(JSON.stringify(ran)).toContain('Writing a new briefing...')
 
   await waitFor(() => r.played.length >= 3, 'three clips to play', { r })
   expect(r.prompts.length).toBe(1)
@@ -439,10 +440,9 @@ test('the controls are the last children of the pane tree and the button row fit
   expect(prev.props?.overflowY).toBe('scroll')
   expect(last.props?.key).toBe('controls')
   const lastKids = (last.children ?? []) as PaneNode[]
-  // the ask field is the very last; the button row right above it
-  expect((lastKids[lastKids.length - 1] as PaneNode).type).toBe('Input')
-  expect((lastKids[lastKids.length - 1] as PaneNode).props?.key).toBe('ask')
-  const row = lastKids[lastKids.length - 2] as PaneNode
+  // the button row is the very last (the 0.7.0 text box under it is gone); no Input anywhere
+  expect(await ui.find({ type: 'Input' } as never)).toBeUndefined()
+  const row = lastKids[lastKids.length - 1] as PaneNode
   const buttons = ((row.children ?? []) as PaneNode[]).filter(c => c.type === 'Button')
   expect(buttons.map(b => b.props?.key)).toEqual(CONTROLS.map(c => c.key))
   expect(buttons.map(b => b.props?.hotkey)).toEqual(CONTROLS.map(c => c.hotkey))
@@ -487,6 +487,29 @@ test('a speed change mid-item plays the tail from the current position', async (
   expect(argv).toContain('atempo=1.75')
   expect(argv[argv.length - 1]).toMatch(/-0-tail\.wav\.\d+\.part$/)
   expect(r.renamed.some(x => /-0-tail\.wav$/.test(x[1] ?? ''))).toBe(true)
+  // then encoded to Opus like a full clip, played as audio/mp4, the tail WAV removed
+  const encode = r.argvs.find(a => a.includes('libopus') && /-0-tail\.wav$/.test(a[a.indexOf('-i') + 1] ?? '')) ?? []
+  expect(encode[encode.length - 1]).toMatch(/-0-tail\.m4a\.part$/)
+  expect(r.renamed.some(x => /-0-tail\.m4a$/.test(x[1] ?? ''))).toBe(true)
+  expect(r.removed.some(p => /-0-tail\.wav$/.test(p))).toBe(true)
+  expect(r.mimes[1]).toBe('audio/mp4')
+  await ui.unmount()
+})
+
+test('without libopus a tail stays WAV (audio/wav), with the one encode toast and no tail toast', async ($, on) => {
+  const isBaseWav = (p: string): boolean => /-base-am_michael-[a-z0-9]+\.wav$/.test(p)
+  const { clock, r, ui } = await playingFirst($, on, {
+    stat: p => (isBaseWav(p) ? 1 : undefined),
+    run: argv => (argv.includes('libopus') ? { exitCode: 1, stderr: 'Unknown encoder libopus' } : {}),
+  })
+  await clock.advance(2000)
+  await ui.press({ key: 'faster' })
+  await waitFor(() => r.played.length >= 2, 'the tail to play', { r })
+  expect(tails(r).length).toBe(1)
+  expect(r.mimes[1]).toBe('audio/wav')
+  // the base is WAV, so no Opus encode of the tail is tried
+  expect(r.argvs.some(a => a.includes('libopus') && /-tail\.wav$/.test(a[a.indexOf('-i') + 1] ?? ''))).toBe(false)
+  expect(r.toasts).toEqual(['ffmpeg could not encode Opus (libopus); keeping clips as WAV, which take about ten times the space.'])
   await ui.unmount()
 })
 

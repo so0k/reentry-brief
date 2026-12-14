@@ -193,16 +193,20 @@ export const basePosition = (offset: number, startedAt: number, now: number, rat
 export const tailStart = (position: number): number =>
   Math.round(Math.max(0, position - BACKTRACK_S) * 1000) / 1000
 
-/** ffmpeg argv: the base clip from `start` seconds on, stretched to `rate` (rate 1: no filter). Format forced for `.part`. */
+/**
+ * ffmpeg argv: the base clip from `start` seconds on, stretched to `rate` (rate 1: no filter),
+ * as WAV (format forced for `.part`): its length is read from the WAV header, and it is then
+ * encoded to Opus like a full clip (encodeArgv).
+ */
 export const tailArgv = (ffmpeg: string, base: string, start: number, rate: number, out: string): string[] => [
   ffmpeg, '-loglevel', 'error', '-y', '-ss', String(start), '-i', base,
   ...(rate === 1 ? [] : ['-filter:a', `atempo=${rate}`]),
   '-f', 'wav', out,
 ]
 
-/** Where the tail of item `i` is written (overwritten by each speed change). */
-export const tailPath = (dir: string, briefingId: string, index: number): string =>
-  `${dir}/clips/${briefingId}-${index}-tail.wav`
+/** Where the tail of item `i` is written (overwritten by each speed change): WAV first, then Opus `.m4a`. */
+export const tailPath = (dir: string, briefingId: string, index: number, ext: ClipExt = 'wav'): string =>
+  `${dir}/clips/${briefingId}-${index}-tail.${ext}`
 
 /** Seconds of audio in a base64 WAV (header only); null when it does not parse. */
 export function wavSeconds(base64: string): number | null {
@@ -282,6 +286,59 @@ export const nextIndex = (index: number, count: number): number =>
   Math.min(Math.max(index + 1, 0), count)
 
 export const prevIndex = (index: number): number => Math.max(index - 1, 0)
+
+// ---- the n/p ring: brief items, then follow-ups ----------------------------------------
+//
+// A position is status.index: 0..items-1 are the brief's items, items..items+qas-1 its
+// follow-up answers (b.qa, oldest first). Stored as a plain index, it survives a reload
+// like an item index does. With no follow-ups the old rules hold (n stays on the last
+// item, p on the first); with follow-ups the positions form one ring.
+
+/** `n`: the position after `index` in a brief of `items` items and `qas` follow-ups. */
+export function ringNext(index: number, items: number, qas: number): number {
+  const last = Math.max(0, items - 1)
+  if (qas <= 0) return nextIndex(Math.min(index, last), last)
+  return (Math.max(0, index) + 1) % (items + qas)
+}
+
+/** `p`: the position before `index` (item 0 goes to the last follow-up when there is one). */
+export function ringPrev(index: number, items: number, qas: number): number {
+  const last = Math.max(0, items - 1)
+  if (qas <= 0) return prevIndex(Math.min(index, last))
+  const total = items + qas
+  return (Math.min(Math.max(0, index), total - 1) - 1 + total) % total
+}
+
+/** The follow-up at position `index` of `b` (undefined on an item, or past the end). */
+export const followUpAt = (b: Briefing | null, index: number): QA | undefined =>
+  b === null || index < b.items.length ? undefined : b.qa?.[index - b.items.length]
+
+/** The position of follow-up `n` (0-based) of `b`. */
+export const followUpPosition = (b: Briefing, n: number): number => b.items.length + n
+
+/**
+ * The briefing the player runs to read follow-up `qa` of `b` aloud: one item per part of
+ * the answer, an id of its own (`<id>-a<time>`, so its clips start with `<id>-` and are
+ * pruned with the brief). Parts are only for playback; n/p never step through them.
+ */
+export function answerBriefing(b: Briefing, qa: QA, parts: readonly string[]): Briefing {
+  const blank = { excerpt: '', firstRow: 0, checkInsWaiting: 0, isInDialog: false, originUuid: '', originPrint: '' }
+  return {
+    ...b,
+    id: `${b.id}-a${qa.at.toString(36)}`,
+    items: parts.map((script, n) => ({ ...blank, kind: 'updates', title: `Follow-up (part ${n + 1})`, script })),
+  }
+}
+
+/**
+ * Rows the main prompt box takes for `text` at `columns` terminal columns (a rough
+ * estimate: 4 columns of chrome, each line wrapped). Only its changes matter: the docked
+ * pane shrinks when the prompt grows and must be drawn again.
+ */
+export function promptRows(text: string, columns: number): number {
+  const width = Math.max(10, columns - 4)
+  return text.split('\n').reduce((n, line) => n + Math.max(1, Math.ceil(cellWidth(line) / width)), 0)
+}
 
 /** Playback is afplay: macOS only. An unknown or unreported platform is given the benefit of the doubt. */
 export const isUnsupportedPlatform = (platform: string | undefined): boolean =>
@@ -661,7 +718,7 @@ export function addHeard(list: readonly Briefing[], id: string, indexes: readonl
   const out = list.map(b => {
     if (b.id !== id) return b
     const have = new Set(b.heard ?? [])
-    const add = indexes.filter(i => Number.isInteger(i) && i >= 0 && i < b.items.length && !have.has(i))
+    const add = [...new Set(indexes)].filter(i => Number.isInteger(i) && i >= 0 && i < b.items.length && !have.has(i))
     if (add.length === 0) return b
     isChanged = true
     return { ...b, heard: [...have, ...add].sort((x, y) => x - y) }
@@ -722,9 +779,10 @@ export type HeaderInput = {
   index: number
   items: number
   speed: number
-  /** Set while the original message (`t`) or a briefer answer is being read aloud. */
+  /** Follow-up answers of the brief (positions items..items+qas-1). */
+  qas?: number
+  /** Set while the original message of a question is read aloud (`t`). */
   reading?: { part: number; parts: number } | null
-  readingWhat?: 'origin' | 'answer' | null
 }
 
 /** The pane header's input for the viewed briefing `b` and the status. */
@@ -734,9 +792,9 @@ export const paneHeader = (view: View, b: Briefing, st: Status): HeaderInput => 
   createdAt: b.createdAt ?? 0,
   index: st.index,
   items: b.items.length,
+  qas: b.qa?.length ?? 0,
   speed: st.speed,
   reading: st.reading,
-  readingWhat: st.readingWhat,
 })
 
 /** The item is a question (it has an origin message, and maybe text to read). */
@@ -749,10 +807,16 @@ export const hasOrigin = (item: Item | undefined): item is Item => isQuestionIte
 export const hasReadableText = (item: Item | undefined, fullOrigin: string): item is Item =>
   isQuestionItem(item) && (fullOrigin !== '' || item.excerpt !== '')
 
-/** "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼); "· reading 2/7" while reading. */
-export const headerText = (h: HeaderInput): string =>
-  `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 item ${h.index + 1}/${h.items}` +
-  (h.reading ? ` \u00b7 ${h.readingWhat === 'answer' ? 'answer' : 'reading'} ${h.reading.part}/${h.reading.parts}` : '')
+/**
+ * "Briefing 2/5 · 14:32 · item 3/6" (the rate shows once, between 🔽 and 🔼), or
+ * "· follow-up 1/2" on a follow-up position; "· reading 2/7" while reading (`t`).
+ */
+export function headerText(h: HeaderInput): string {
+  const qas = h.qas ?? 0
+  const where = h.index >= h.items && qas > 0 ? `follow-up ${Math.min(h.index - h.items + 1, qas)}/${qas}` : `item ${h.index + 1}/${h.items}`
+  return `Briefing ${h.viewed + 1}/${h.count} \u00b7 ${formatClock(h.createdAt)} \u00b7 ${where}` +
+    (h.reading ? ` \u00b7 reading ${h.reading.part}/${h.reading.parts}` : '')
+}
 
 /** The help panel, one string per line (kept short: the pane is narrow). */
 export const HELP_LINES: readonly string[] = [
@@ -765,10 +829,13 @@ export const HELP_LINES: readonly string[] = [
   't \u{1f50a} read that message aloud (t again stops)',
   'While reading, n/p move by part, r repeats one.',
   'a \u{1f4ac} ask the briefer (a dialog; type under',
-  '  Other). The answer is shown and read aloud.',
-  'l read the last answer aloud again',
-  'y append the last answer to your prompt',
+  '  Other). The answer is a new follow-up.',
+  'Follow-ups (Q1, Q2...) come after the last item:',
+  '  n/p go on to them and wrap back to item 1.',
+  'l read this follow-up (else the newest) aloud',
+  'y add this follow-up (else the newest) to your prompt',
   'q \u2716 close (Esc closes too)     ? this help',
   'Above a question dialog the strip is click-only.',
   '/reentry or ctrl+x v starts a briefing.',
+  '/reentry show reopens the pane, no new briefing.',
 ]

@@ -11,6 +11,7 @@ import {
   STRIP_MAX_ROWS,
   addHeard,
   ageText,
+  answerBriefing,
   baseClipPath,
   basePosition,
   buildBriefing,
@@ -22,6 +23,7 @@ import {
   controlsWidth,
   encodeArgv,
   formatClock,
+  followUpAt,
   formatRate,
   headerText,
   isBlockFocused,
@@ -36,15 +38,19 @@ import {
   parseServerLine,
   parseSynthOutput,
   plainText,
+  promptRows,
   planLayoutRows,
   planRows,
   pushHistory,
+  ringNext,
+  ringPrev,
   rowWidth,
   splitLines,
   stepView,
   stretchArgv,
   stripPlan,
   tailArgv,
+  tailPath,
   tailStart,
   wavSeconds,
 } from './player'
@@ -150,7 +156,10 @@ test('the dialog strip plan stays within its hard row budget, with the rate on t
 
 test('help lists every key with its icon, the presets, the click-only strip and /reentry', () => {
   const help = HELP_LINES.join('\n')
-  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'a', 'y', 'q', '?']) expect(help).toContain(`${k} `)
+  for (const k of ['[', ']', 'p', 'n', 's', 'r', '-', '=', 'o', 't', 'a', 'l', 'y', 'q', '?']) expect(help).toContain(`${k} `)
+  expect(help).toMatch(/follow-up/)
+  expect(help).toMatch(/\/reentry show/)
+  expect(help).not.toMatch(/Tab/)
   for (const icon of ['⏮', '⏭', '◀', '▶', '⏯', '\u{1f501}', '\u{1f53d}', '\u{1f53c}', '\u{1f4cd}', '\u{1f50a}', '✖']) expect(help).toContain(icon)
   expect(help).toMatch(/stops at 1×/)
   expect(help).toMatch(/wraps to 1×/)
@@ -221,6 +230,8 @@ test('addHeard adds new in-range indexes, sorted; nothing new returns the same l
   const once = addHeard(list, 'x2', [2, 0, 9])
   expect(once[1]?.heard).toEqual([0, 2])
   expect(addHeard(once, 'x2', [0])).toBe(once)
+  // the dwell marks [0, index]: on item 0 that is [0, 0], stored once
+  expect(addHeard(list, 'x2', [0, 0])[1]?.heard).toEqual([0])
 })
 
 test('clipsToPrune matches base and x<rate> clips (.m4a and .wav) of dropped ids only', () => {
@@ -230,6 +241,8 @@ test('clipsToPrune matches base and x<rate> clips (.m4a and .wav) of dropped ids
   ]
   expect(clipsToPrune(names, ['abc1'])).toEqual(['abc1-0-base-v-h.wav', 'abc1-2-x1.5-v-h.wav', 'abc1-1-base-v-h.m4a', 'abc1-3-x1.75-v-h.m4a'])
   expect(clipsToPrune(names, [])).toEqual([])
+  // tails (WAV, and Opus since 0.7.x) and the clips of an answer read aloud (<id>-a<time>) go with their brief
+  expect(clipsToPrune(['abc1-0-tail.wav', 'abc1-0-tail.m4a', 'abc1-ax1-0-base-v-h.m4a', 'abc10-0-tail.m4a'], ['abc1'])).toEqual(['abc1-0-tail.wav', 'abc1-0-tail.m4a', 'abc1-ax1-0-base-v-h.m4a'])
 })
 
 test('stepView stays inside the history; headerText reads Briefing n/m · HH:MM · item i/j, then the part read', () => {
@@ -243,6 +256,49 @@ test('stepView stays inside the history; headerText reads Briefing n/m · HH:MM 
   expect(formatClock(new Date(2026, 3, 2, 9, 5).getTime())).toBe('09:05')
   expect(headerText({ viewed: 1, count: 5, createdAt: at, index: 2, items: 6, speed: 1.5, reading: { part: 2, parts: 7 } })).toBe('Briefing 2/5 · 14:32 · item 3/6 · reading 2/7')
   expect(headerText({ viewed: 1, count: 5, createdAt: at, index: 2, items: 6, speed: 1.5, reading: null })).toBe('Briefing 2/5 · 14:32 · item 3/6')
+  // a follow-up position: past the items
+  expect(headerText({ viewed: 0, count: 1, createdAt: at, index: 6, items: 6, qas: 2, speed: 1.5 })).toBe('Briefing 1/1 · 14:32 · follow-up 1/2')
+  expect(headerText({ viewed: 0, count: 1, createdAt: at, index: 7, items: 6, qas: 2, speed: 1.5 })).toBe('Briefing 1/1 · 14:32 · follow-up 2/2')
+})
+
+test('the n/p ring: items, then follow-ups, wrapping; with no follow-ups the old rules (stay at the ends)', () => {
+  // no follow-ups: n stays on the last item, p on the first (nextIndex/prevIndex)
+  expect(ringNext(2, 3, 0)).toBe(2)
+  expect(ringNext(0, 3, 0)).toBe(1)
+  expect(ringPrev(0, 3, 0)).toBe(0)
+  expect(ringPrev(2, 3, 0)).toBe(1)
+  // three items and two follow-ups: 0 1 2 | 3 4, then back to 0
+  expect(ringNext(2, 3, 2)).toBe(3)
+  expect(ringNext(3, 3, 2)).toBe(4)
+  expect(ringNext(4, 3, 2)).toBe(0)
+  expect(ringPrev(3, 3, 2)).toBe(2)
+  expect(ringPrev(0, 3, 2)).toBe(4)
+  expect(ringPrev(4, 3, 2)).toBe(3)
+  // a stale index past the end is held inside the ring
+  expect(ringPrev(9, 3, 2)).toBe(3)
+  expect(ringNext(9, 3, 0)).toBe(2)
+})
+
+test('followUpAt maps positions past the items to b.qa; answerBriefing derives one item per part', () => {
+  const b = { id: 'b1', createdAt: 0, key: 'k', dialogId: '', headline: 'h', questionCount: 0, hasUpdates: false, isFallback: false,
+    items: [{ kind: 'headline', title: 'Overview', script: 'o', excerpt: '', firstRow: 0, checkInsWaiting: 0, isInDialog: false, originUuid: '', originPrint: '' }],
+    qa: [{ question: 'q1', answer: 'a1', at: 35 }, { question: 'q2', answer: 'a2', at: 36 }] } as Briefing
+  expect(followUpAt(b, 0)).toBeUndefined()
+  expect(followUpAt(b, 1)?.question).toBe('q1')
+  expect(followUpAt(b, 2)?.question).toBe('q2')
+  expect(followUpAt(b, 3)).toBeUndefined()
+  expect(followUpAt(null, 1)).toBeUndefined()
+  const d = answerBriefing(b, b.qa?.[1] as never, ['one.', 'two.'])
+  expect(d.id).toBe('b1-a10')
+  expect(d.items.map(i => i.script)).toEqual(['one.', 'two.'])
+})
+
+test('promptRows: one row per line, long lines wrap at the prompt width', () => {
+  expect(promptRows('', 80)).toBe(1)
+  expect(promptRows('hello', 80)).toBe(1)
+  expect(promptRows('a\nb\nc', 80)).toBe(3)
+  expect(promptRows('x'.repeat(76), 80)).toBe(1)
+  expect(promptRows('x'.repeat(77), 80)).toBe(2)
 })
 
 // ---- resume mid-item -------------------------------------------------------------------------
@@ -263,6 +319,8 @@ test('tailArgv seeks the base clip and stretches; rate 1 has no filter', () => {
     'ffmpeg', '-loglevel', 'error', '-y', '-ss', '2.75', '-i', '/b.wav', '-filter:a', 'atempo=1.75', '-f', 'wav', '/o.part',
   ])
   expect(tailArgv('ffmpeg', '/b.wav', 2.75, 1, '/o.part')).not.toContain('-filter:a')
+  expect(tailPath('/d', 'b1', 2)).toBe('/d/clips/b1-2-tail.wav')
+  expect(tailPath('/d', 'b1', 2, 'm4a')).toBe('/d/clips/b1-2-tail.m4a')
 })
 
 test('wavSeconds reads the data size over the byte rate; junk is null', () => {
