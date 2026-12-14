@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { buildDigest } from './digest'
 import { buildBriefing, buildItems } from './player'
-import { SUMMARY_SCHEMA, askBriefer, buildAskPrompt, buildPrompt, fallbackSummary, heardItems, parseSummary, pickPrevious, previousSection, summarize, usageText } from './summarize'
+import { SUMMARY_SCHEMA, SYSTEM, askBriefer, buildAskPrompt, buildPrompt, fallbackSummary, heardItems, parseSummary, pickPrevious, previousSection, summarize, usageText } from './summarize'
 
 const rows = [
   { role: 'user' as const, text: 'Add caching', uuid: 'u1' },
@@ -191,4 +191,14 @@ test('ask: the conversation is a cached block first, then briefing, thread and q
   expect(usageText(usage)).toBe('context 12k tokens (12k cached) \u00b7 150 out')
   const none = { model: { complete: async () => ({ isAnswered: false as const, reason: 'api-error' }) } }
   expect((await askBriefer(none, digest, 'haiku', b, 'Why?')).isError).toBe(true)
+})
+
+test('the briefer prompt forbids the phrases the user found noise: still open, check-in age, yes or no', () => {
+  // The prompt may only name these as banned ("never ..."), never ask for them.
+  expect(SYSTEM).not.toContain('say it is still open from the last briefing')
+  expect(SYSTEM).not.toContain('first raised three check-ins ago, still unanswered')
+  expect(SYSTEM).not.toContain('exactly what answer is needed')
+  expect(SYSTEM).toContain('Do not say it is still open, carried over, or from a previous briefing')
+  expect(SYSTEM).toContain('Never mention how long a question has waited')
+  expect(SYSTEM).toContain('never "needs a yes or no"')
 })
