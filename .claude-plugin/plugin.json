@@ -1,6 +1,6 @@
 {
   "name": "reentry-brief",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Spoken re-entry briefing: when you come back to this session, hear every question still waiting on you, with the shorthand expanded, plus what was done meanwhile.",
   "types": "./types/index.d.ts",
   "userConfig": {
@@ -31,6 +31,38 @@
       "title": "Kokoro voice",
       "description": "Voice name from the Kokoro voices file.",
       "default": "am_michael"
+    },
+    "voiceEngine": {
+      "type": "string",
+      "title": "Voice engine",
+      "description": "kokoro renders speech on this Mac. fish sends the text to api.fish.audio. /reentry voice switches too, and its choice wins.",
+      "options": [
+        "kokoro",
+        "fish"
+      ],
+      "default": "kokoro"
+    },
+    "fishApiKey": {
+      "type": "string",
+      "title": "Fish Audio API key",
+      "description": "Only for the fish voice. Empty = the macOS Keychain item named fish-api-key, if there is one.",
+      "sensitive": true
+    },
+    "fishVoice": {
+      "type": "string",
+      "title": "Fish Audio voice",
+      "description": "Voice id (reference_id) from fish.audio.",
+      "default": "933563129e564b19a115bedd57b7406a"
+    },
+    "fishModel": {
+      "type": "string",
+      "title": "Fish Audio model",
+      "description": "s3-pro-free costs nothing under fair-use limits; s3-pro is billed.",
+      "options": [
+        "s3-pro-free",
+        "s3-pro"
+      ],
+      "default": "s3-pro-free"
     },
     "speed": {
       "type": "number",
@@ -64,6 +96,6 @@
   "homepage": "https://github.com/so0k/reentry-brief",
   "repository": "https://github.com/so0k/reentry-brief",
   "network": {
-    "hosts": []
+    "hosts": ["api.fish.audio"]
   }
 }

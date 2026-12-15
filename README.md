@@ -54,7 +54,7 @@ Then tell me what you found, what will be installed, and what can be skipped bec
 - Optional, only if I agree separately: ffmpeg via Homebrew (brew install ffmpeg, about 135 MB with dependencies) for speed presets above 1x.
 - The plugin itself, installed with: /plugin install reentry-brief --marketplace so0k/reentry-brief
 How long it typically takes: about 2 to 10 minutes, mostly the downloads, depending on my network.
-Where data goes: everything voice-related stays under ~/.cache/reentry-brief, plus the plugin's own folder managed by Claude Code. Playback is macOS only (afplay). At run time, each briefing sends the session transcript text to my Claude model (Haiku by default) through my normal Claude Code access; the audio is rendered locally.
+Where data goes: everything voice-related stays under ~/.cache/reentry-brief, plus the plugin's own folder managed by Claude Code. Playback is macOS only (afplay). At run time, each briefing sends the session transcript text to my Claude model (Haiku by default) through my normal Claude Code access; the audio is rendered locally (unless I switch to the optional Fish Audio voice).
 Licences: kokoro-onnx is MIT; phonemizer is GPL-3 (installed into the venv, not bundled in the plugin); the Kokoro model is Apache-2.0 per upstream (please say that this is as stated by upstream, not something you verified); the plugin is MIT.
 Then ask: "Proceed? (yes/no)" and stop until I answer.
 
@@ -89,7 +89,7 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 
 ## Usage
 
-- `/reentry` (or `ctrl+x v`): play the briefing now. If the session moved on since the newest briefing (or that one is a fallback written without the model), a new one is written first and the command says "Writing a new briefing..."; otherwise the newest is played again with no model call and it says "Reopening the 14:32 briefing (nothing new since).". `/reentry stop` stops it. `/reentry show` (or `/reentry open`) reopens the pane on the newest stored briefing, ready where you left it, without writing a briefing or playing anything (with none stored: "No briefing yet: run /reentry."); use it after `q` closed the pane. `/reentry setup` checks the voice setup. `/reentry ask <question>` asks the briefer a follow-up; a bare `/reentry ask` opens the ask dialog (see below). (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
+- `/reentry` (or `ctrl+x v`): play the briefing now. If the session moved on since the newest briefing (or that one is a fallback written without the model), a new one is written first and the command says "Writing a new briefing..."; otherwise the newest is played again with no model call and it says "Reopening the 14:32 briefing (nothing new since).". `/reentry stop` stops it. `/reentry show` (or `/reentry open`) reopens the pane on the newest stored briefing, ready where you left it, without writing a briefing or playing anything (with none stored: "No briefing yet: run /reentry."); use it after `q` closed the pane. `/reentry setup` checks the voice setup. `/reentry voice` says which voice is in use and switches it (see Fish Audio voice below). Any other word after `/reentry` answers with the usage instead of writing a briefing. `/reentry ask <question>` asks the briefer a follow-up; a bare `/reentry ask` opens the ask dialog (see below). (Claude Code ships its own `/brief`, which a mod may not take, hence the name.)
 - When you return (terminal focus regained, or rex focus polled as a fallback) after Claude did work, a band and toast offer the briefing; set `autoPlay` to play at once.
 - If the voice is not set up, the first `/reentry` toasts "Voice not set up: run /reentry setup" once and speaks with the macOS system voice meanwhile.
 - No repeats: each briefing records what you took in of it (an item played to its end, or shown as the pane's current item for 5 seconds while the terminal has focus; the headline counts whenever an item was read). The next briefing gets those parts, plus any follow-ups you asked, as "already heard", with the row where that briefing stopped: its catch-up covers only what is new, its headline says what changed, and a question you already heard and that has not changed is a one- or two-sentence reminder. A question you never got to is still read in full.
@@ -98,7 +98,7 @@ Check the result any time with `/reentry setup`: it lists Python and `kokoro_onn
 
 ## Pane, keys and history
 
-The pane body (headline, item list, the item's script and, for a question, where it was first asked) scrolls; the header `Briefing 2/5 · 14:32 · item 3/6` and one centered row of icon buttons (the rate is shown between 🔽 and 🔼) are pinned at the bottom of the pane, right above the prompt (the body is the pane's one `overflowY="scroll"` Box; what is stacked below it stays put). The buttons are cards (a Button that holds a Box draws no `[ ]` brackets, only one column at its left), so the whole row, rate included, is 52 columns at 1.5× (53 at 1.25× and 1.75×, 50 at 1× and 2×) and stays on one line in a pane that wide. The hotkeys are not drawn on the buttons; `?` names each. Keys work while the pane has focus:
+The pane body (headline, item list, the item's script and, for a question, where it was first asked) scrolls. While Kokoro reads the briefing, the sentence you are hearing is drawn in the theme's accent color (an item of one sentence too), and it stays marked while paused; the text and its wrapping do not move. Items read whole (Fish Audio), follow-up answers and messages read with `t` are not marked. The header `Briefing 2/5 · 14:32 · item 3/6` and one centered row of icon buttons (the rate is shown between 🔽 and 🔼) are pinned at the bottom of the pane, right above the prompt (the body is the pane's one `overflowY="scroll"` Box; what is stacked below it stays put). The buttons are cards (a Button that holds a Box draws no `[ ]` brackets, only one column at its left), so the whole row, rate included, is 52 columns at 1.5× (53 at 1.25× and 1.75×, 50 at 1× and 2×) and stays on one line in a pane that wide. The hotkeys are not drawn on the buttons; `?` names each. Keys work while the pane has focus:
 
 | key | icon | action |
 | --- | --- | --- |
@@ -136,6 +136,7 @@ Every toast the mod can show:
 | --- | --- |
 | `Re-entry briefing ready: <n> waiting on you. ctrl+x v to play.` | you came back after Claude worked, a briefing is ready and `autoPlay` is off |
 | `Voice not set up: run /reentry setup` | once per load, the first time the system voice stands in because the venv or models are missing |
+| `Fish Audio failed (<reason>); using Kokoro.` | once per load or switch, when a Fish Audio request fails |
 | `Kokoro failed; using the system voice.` | once per load, the first time the system voice stands in although the setup is there |
 | `ffmpeg could not encode Opus (libopus); keeping clips as WAV, which take about ten times the space.` | once per load, when ffmpeg cannot encode Opus (clips and tails stay WAV) |
 | `ffmpeg could not change the speed (<path>); playing at 1x. Install ffmpeg or set its path in the plugin options.` | once per load, when a speed stretch fails (not after the Opus toast) |
@@ -172,15 +173,32 @@ Every toast the mod can show:
 | `model` | `haiku` | summarizer model (`haiku` or `sonnet`) |
 | `pythonPath` | empty (auto) | interpreter with `kokoro_onnx` and `numpy`. Empty: `~/.cache/reentry-brief/venv/bin/python` if it exists, else `python3` |
 | `voice` | `am_michael` | Kokoro voice |
+| `voiceEngine` | `kokoro` | `kokoro` (this Mac) or `fish` (Fish Audio, see below). `/reentry voice` overrides it |
+| `fishApiKey` | empty | Fish Audio API key, kept in the macOS Keychain by Claude Code. Empty: the Keychain item `fish-api-key` |
+| `fishVoice` | a Fish Audio sample voice | Fish Audio voice id (`reference_id`) |
+| `fishModel` | `s3-pro-free` | `s3-pro-free` (no charge, fair-use limits) or `s3-pro` (billed) |
 | `speed` | `1.5` | initial rate; one of the presets 1, 1.25, 1.5, 1.75, 2 (anything else snaps to the nearest, so an old 1.4 or 1.6 becomes 1.5) |
 | `ffmpegPath` | empty (auto) | ffmpeg used for the time-stretch. Empty: `ffmpeg` on PATH, then `/opt/homebrew/bin/ffmpeg`, `/usr/local/bin/ffmpeg`. If it fails or is missing the 1× clip plays and a toast says so once |
 | `autoPlay` | off | on return with an unheard briefing: play at once (off: band + toast) |
 | `autoPlayOnDialog` | on | on return while an AskUserQuestion dialog waits: play at once, dialog first |
 | `maxDigestChars` | 300000 | cap on conversation text sent to the summarizer (newest kept) |
 
+## Fish Audio voice (optional)
+
+`/reentry voice fish` renders speech with [Fish Audio](https://fish.audio) instead of Kokoro with the `fishModel` option's model (`s3-pro-free` by default), `/reentry voice fish s3-pro` uses the billed `s3-pro` model (`/reentry voice fish s3-pro-free` the free one), `/reentry voice kokoro` switches back, and `/reentry voice` says which is in use and how long the last clips took. The choice (engine and model) is kept across sessions and wins over the options. Fish Audio renders and plays each item whole (one request per item). It needs an API key: set the `fishApiKey` option, or add a Keychain item (it prompts for the key, so the key stays out of your shell history):
+
+```
+security add-generic-password -a "$USER" -s fish-api-key -w
+```
+
+The text being spoken is sent to `api.fish.audio`. If a request fails, Kokoro renders that item and a toast says why; after two failures in a row Fish is not asked again until a reload or `/reentry voice fish`.
+
 ## Speech pipeline and speed
 
-- Kokoro renders each item once, at 1×, to WAV; ffmpeg encodes it to Opus at 32 kb/s in an MP4 container (`<id>-<n>-base-<voice>-<hash>.m4a`, about a tenth of the WAV) and the WAV is deleted. Opus in Ogg is not used: afplay stops it early. A WAV of the same name left by an earlier version is encoded instead of rendered again. If ffmpeg cannot encode Opus (no libopus), the WAV is kept and a toast says so once. The other rates are ffmpeg `atempo` stretches of that clip (`<id>-<n>-x1.5-<voice>-<hash>.m4a`, about 0.1 s each), cached beside it. Presets: 1, 1.25, 1.5, 1.75, 2. `=` steps up and wraps 2 → 1; `-` steps down and stops at 1. The same goes for the strip buttons and `reentry-ctl.sh faster|slower`. Changing speed carries on from where you are in the current item (a quarter second before, so no word is lost) at the new rate; if ffmpeg cannot cut that tail, the item restarts at the new rate and a toast says so once. The tail is cut as WAV (its header says how much is left), then encoded to Opus like a full clip (`<id>-<n>-tail.m4a`, the WAV deleted); without libopus it stays WAV. The next item is prefetched (base and current-rate clip).
+- The Kokoro server holds over 1 GB while loaded, in each session that uses it. It exits after 60 seconds without a request and starts again for the next one (about half a second).
+
+- Kokoro renders and plays an item sentence by sentence (a sentence of fewer than 25 characters goes with its neighbour; it cuts only where a capital or a digit follows the stop, so "e.g. this" and "0.7.0" stay whole), so a long item starts as soon as its first sentence is rendered instead of after the whole item. A briefing whose items are all one sentence is played the same way, one sentence per item. Follow-up answers are read the same way. The next two sentences are rendered while one plays. afplay takes about 0.9 s longer than the clip it plays, so each sentence starts one clip length after the one before started (the length is read from the clip's header) and the two plays overlap for that moment; between items a 0.35 s pause is added. Pause, `n`, `p`, a speed change and `q` stop both plays. A resume or speed change carries on in the sentence it stopped in. An item counts as heard after its last sentence. Sentence clips are cached as items of their own (`<id>-s-<n>-...`). Fish Audio reads whole items, and so does `t`.
+- Each Kokoro clip is rendered once, at 1×, to WAV; ffmpeg encodes it to Opus at 32 kb/s in an MP4 container (`<id>-<n>-base-<voice>-<hash>.m4a`, about a tenth of the WAV) and the WAV is deleted. Opus in Ogg is not used: afplay stops it early. A WAV of the same name left by an earlier version is encoded instead of rendered again. If ffmpeg cannot encode Opus (no libopus), the WAV is kept and a toast says so once. The other rates are ffmpeg `atempo` stretches of that clip (`<id>-<n>-x1.5-<voice>-<hash>.m4a`, about 0.1 s each), cached beside it. Presets: 1, 1.25, 1.5, 1.75, 2. `=` steps up and wraps 2 → 1; `-` steps down and stops at 1. The same goes for the strip buttons and `reentry-ctl.sh faster|slower`. Changing speed carries on from where you are in the current item (a quarter second before, so no word is lost) at the new rate; if ffmpeg cannot cut that tail, the item restarts at the new rate and a toast says so once. The tail is cut as WAV (its header says how much is left), then encoded to Opus like a full clip (`<id>-<n>-tail.m4a`, the WAV deleted); without libopus it stays WAV. The next item is prefetched (base and current-rate clip).
 - A saved speed survives a hot reload (snapped to a preset); a rate equal to the untouched default (1.5, or 1.4 from older versions) yields to the configured `speed`.
 - The rate is shown in the pane between 🔽 and 🔼, in the band, and in the dialog strip's status line.
 - `tts/kokoro_server.py` is one persistent Kokoro process (model loaded once, about 3 s saved per clip). The mod starts it lazily with `$.process.open`, sends one JSON request line per clip (`{id, text, voice, lang, out}`), and matches the reply lines (`{id, out, seconds}` or `{id, error}`) by id. Requests go out one at a time, and one nobody needs any more (playback moved on or stopped) is never sent. The process ends with the session or a reload and is restarted on demand after a crash. If it cannot run, the one-shot `tts/synth.py` is used, and then the system voice as the last resort.
@@ -219,8 +237,8 @@ Each follow-up question is one more call over the same digest (cheaper when a se
 
 ## Privacy
 
-- Each briefing makes **one** model call (`$.model.complete`), and each follow-up question one more, through your own Claude Code model access, with the model you choose (`haiku` by default). The conversation text (newest first, capped by `maxDigestChars`) is sent to that model as the prompt, exactly as if you had typed it into the session. The plugin makes no other network request and talks to no server of its own; it needs no `network.hosts`.
-- Speech is rendered locally by Kokoro. Nothing is uploaded.
+- Each briefing makes **one** model call (`$.model.complete`), and each follow-up question one more, through your own Claude Code model access, with the model you choose (`haiku` by default). The conversation text (newest first, capped by `maxDigestChars`) is sent to that model as the prompt, exactly as if you had typed it into the session. Apart from the optional Fish Audio voice below, the plugin makes no other network request and talks to no server of its own.
+- Speech is rendered locally by Kokoro by default, and nothing is uploaded. With the Fish Audio voice on, every text read aloud (briefings, answers, and original messages read with `t`) is sent to `api.fish.audio`; Fish Audio's own terms cover what happens to it there.
 - The only downloads are the one-time ones from `setup.sh` (PyPI, GitHub releases).
 
 ## Troubleshooting

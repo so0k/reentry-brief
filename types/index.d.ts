@@ -90,10 +90,17 @@ export type Status = {
    */
   reading?: { part: number; parts: number } | null
   /**
-   * On a follow-up position: the part of its answer (0-based) playing or paused in. A long
-   * answer is played in parts; n/p never step through them. Absent or null otherwise.
+   * The part (0-based) playing or paused in, where a resume starts: of a follow-up answer
+   * (played in parts; n/p never step through them), or the sentence of a brief item
+   * Kokoro plays sentence by sentence. Set when the part is started, before its audio
+   * is ready. Absent or null otherwise.
    */
   part?: number | null
+  /**
+   * The sentence of brief item `index` whose audio has started (the pane highlights it
+   * while playing). Null while an item's first sentence is made, and when items play whole.
+   */
+  spoken?: { index: number; part: number } | null
   /** The follow-up question being answered right now ('' or absent when none). */
   asking?: string | null
 }
