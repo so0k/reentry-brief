@@ -7,10 +7,14 @@ Speech is always rendered at speed 1.0 (the mod time-stretches with ffmpeg).
 Each WAV is written atomically (out.part, then os.replace) and one JSON line is
 printed per request, flushed at once:
     {"id": ..., "out": ..., "seconds": ...}   or   {"id": ..., "error": "..."}
-Exits on EOF (the mod closes stdin / ends the process at reload or session end).
+Exits on EOF (the mod closes stdin / ends the process at reload or session end), and
+after REENTRY_IDLE_S seconds (default 60) without a request: the loaded model holds over
+1 GB per session, and loading it again takes about half a second. The mod starts a new
+server for the next request.
 """
 import json
 import os
+import select
 import sys
 import wave
 
@@ -45,6 +49,33 @@ def reply(obj: dict) -> None:
     REPLY.flush()
 
 
+def idle_seconds() -> float:
+    try:
+        return max(1.0, float(os.environ.get("REENTRY_IDLE_S", "60")))
+    except ValueError:
+        return 60.0
+
+
+def requests(fd: int, idle: float):
+    """Lines from `fd`, until EOF or `idle` seconds pass with none waiting.
+    Reads the descriptor itself: select() does not see what a file object has buffered."""
+    buf = b""
+    while True:
+        line, sep, rest = buf.partition(b"\n")
+        if sep:
+            buf = rest
+            yield line.decode("utf-8", "replace")
+            continue
+        if not select.select([fd], [], [], idle)[0]:
+            return
+        piece = os.read(fd, 65536)
+        if not piece:
+            if buf:
+                yield buf.decode("utf-8", "replace")
+            return
+        buf += piece
+
+
 def main() -> int:
     try:
         import numpy as np
@@ -55,7 +86,7 @@ def main() -> int:
         reply({"id": "", "error": f"load failed: {type(exc).__name__}: {exc}"})
         return 1
 
-    for line in sys.stdin:
+    for line in requests(sys.stdin.fileno(), idle_seconds()):
         line = line.strip()
         if not line:
             continue

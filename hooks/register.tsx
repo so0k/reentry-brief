@@ -3,6 +3,7 @@ import type { Register } from 'claude-code'
 
 import {
   PANE,
+  REENTRY_ARGS,
   appendAnswerToPrompt,
   briefPlan,
   briefPlanText,
@@ -23,6 +24,7 @@ import {
   resetOriginCache,
   onFocus,
   push,
+  voiceCommand,
   requestRefresh,
   scrollToOrigin,
   start,
@@ -48,6 +50,8 @@ import {
   originLabel,
   paneHeader,
   plainText,
+  sentenceSpans,
+  spokenSentence,
   stripPlan,
 } from './player'
 import { usageText } from './summarize'
@@ -126,6 +130,8 @@ export const register: Register = (on, options) => {
       push({ type: 'stop' })
       return { text: 'Briefing stopped.' }
     }
+    const voice = /^voice\b\s*(.*)$/i.exec(arg)
+    if (voice !== null) return { text: await voiceCommand($, (voice[1] ?? '').trim()) }
     if (arg === 'show' || arg === 'open') {
       const newest = await newestBriefing($)
       if (newest === null) return { text: 'No briefing yet: run /reentry.' }
@@ -142,6 +148,8 @@ export const register: Register = (on, options) => {
       push({ type: 'ask', question })
       return { text: 'Asking the briefer...' }
     }
+    // Any other word: the usage, not a briefing (a briefing is a model call).
+    if (arg !== '') return { text: `Unknown: /reentry ${arg}. Use /reentry ${REENTRY_ARGS}.` }
     // Decided here as the driver will (no model call), so the answer says what happens.
     const plan = await briefPlan($)
     push({ type: 'brief', isForced: plan.reuse === null })
@@ -387,7 +395,15 @@ export const register: Register = (on, options) => {
             {`${ageText(item.checkInsWaiting)}${item.isInDialog ? ' - on screen now' : ''}`}
           </Text>
         )}
-        {item !== undefined && <Text wrap="wrap">{item.script}</Text>}
+        {item !== undefined && (
+          // The sentence being spoken stands out by color only: the text and its wrapping
+          // stay the same as the highlight moves (every sentence is a span either way).
+          <Text wrap="wrap">
+            {sentenceSpans(item.script, spokenSentence(st, b.items.length)).map(s => (
+              <Text color={s.isCurrent ? 'suggestion' : undefined}>{s.text}</Text>
+            ))}
+          </Text>
+        )}
         {originNode}
         {followUpNode}
         {qaNode}

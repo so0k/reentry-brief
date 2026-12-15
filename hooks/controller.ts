@@ -40,6 +40,10 @@ import {
   ringPrev,
   readingBriefing,
   serverRequestLine,
+  clipSeconds,
+  placeIndex,
+  sentenceBriefing,
+  sentences,
   speechParts,
   splitLines,
   stepView,
@@ -51,7 +55,10 @@ import {
   tailStart,
   wavSeconds,
 } from './player'
+import type { Place } from './player'
 import { findRequestId } from './origin'
+import { FISH_ARGV, FISH_KEYCHAIN_ITEM, FISH_TIMEOUT_S, fishConfig, fishProblem, fishVoiceTag, isFishModel, isVoiceEngine } from './fish'
+import type { VoiceEngine } from './fish'
 import { resolveFfmpeg, resolveModels, resolvePython } from './resolve'
 import type { Ffmpeg, Models, Python } from './resolve'
 import { QA_MAX, askBriefer, briefedToken, pickPrevious, summarize } from './summarize'
@@ -88,6 +95,10 @@ export type Options = {
   pythonPath: string
   ffmpegPath: string
   voice: string
+  voiceEngine: string
+  fishApiKey: string
+  fishVoice: string
+  fishModel: string
   speed: number
   autoPlay: boolean
   autoPlayOnDialog: boolean
@@ -98,6 +109,10 @@ export const DEFAULTS: Options = {
   pythonPath: '', // '' = auto-detect (see resolve.ts)
   ffmpegPath: '',
   voice: 'am_michael',
+  voiceEngine: 'kokoro',
+  fishApiKey: '', // '' = the Keychain item FISH_KEYCHAIN_ITEM
+  fishVoice: '933563129e564b19a115bedd57b7406a',
+  fishModel: 's3-pro-free',
   speed: 1.5,
   autoPlay: false,
   autoPlayOnDialog: true,
@@ -183,7 +198,19 @@ let serverFailures = 0
 let serverChain: Promise<unknown> = Promise.resolve()
 let reqSeq = 0
 
+// The voice: `/reentry voice` overrides the option (kept in $.store).
+let engineNow: VoiceEngine | null = null
+/** The Fish model `/reentry voice fish <model>` chose (kept in $.store); null = the option. */
+let fishModelNow: string | null = null
+/** The Fish key once found; never logged, shown or stored by the mod. */
+let fishKey: string | null = null
+/** Fish failures in a row: after two, Kokoro is used until a reload or `/reentry voice fish`. */
+let fishFailures = 0
+/** What the last render of each engine took, for `/reentry voice`. */
+let lastRender: Partial<Record<VoiceEngine, { ms: number; chars: number }>> = {}
+
 // Toasts said once per load.
+let hasToastedFish = false
 let hasToastedFallback = false
 let hasToastedStretch = false
 let hasToastedTail = false
@@ -240,7 +267,14 @@ export function configure(raw: Partial<Options>): Options {
   // the control file's claim counter (declared with startControl): the old load's timers
   // die with it, so its claim names are not reused while it still works on one
   takeSeq = 0
+  // the voice
+  engineNow = null
+  fishModelNow = null
+  fishKey = null
+  fishFailures = 0
+  lastRender = {}
   // toasts
+  hasToastedFish = false
   hasToastedFallback = false
   hasToastedStretch = false
   hasToastedTail = false
@@ -750,8 +784,149 @@ async function exists($: Engine, path: string): Promise<boolean> {
   }
 }
 
-/** Kokoro's 1x clip of item `i`: the server first, the one-shot synth.py as fallback. */
+/** The engine in use: what `/reentry voice` chose, else the option. */
+async function voiceEngine($: Engine): Promise<VoiceEngine> {
+  if (engineNow === null) {
+    const saved = await $.store.get('voiceEngine').catch(() => undefined)
+    const model = await $.store.get('fishModel').catch(() => undefined)
+    if (isFishModel(model)) fishModelNow = model
+    engineNow ??= isVoiceEngine(saved) ? saved : isVoiceEngine(opts.voiceEngine) ? opts.voiceEngine : 'kokoro'
+  }
+  return engineNow
+}
+
+/** The Fish model in use: what `/reentry voice` chose, else the option (read voiceEngine first). */
+function fishModel(): string {
+  return fishModelNow ?? opts.fishModel
+}
+
+/** The Fish API key: the option, else the Keychain item; '' when there is none. */
+async function fishApiKey($: Engine): Promise<string> {
+  if (opts.fishApiKey !== '') return opts.fishApiKey
+  if (fishKey !== null) return fishKey
+  try {
+    const done = await $.process.run(['/usr/bin/security', 'find-generic-password', '-s', FISH_KEYCHAIN_ITEM, '-w'], { timeoutMs: 60000 })
+    const key = done.exitCode === 0 ? done.stdout.trim() : ''
+    if (key !== '') fishKey = key // a missing key is looked up again: it may be added later
+    return key
+  } catch {
+    return ''
+  }
+}
+
+/** Renders `text` with Fish Audio to the WAV `out`; null when done, else why not. */
+async function fishRender($: Engine, text: string, out: string): Promise<string | null> {
+  const key = await fishApiKey($)
+  if (key === '') return 'no API key'
+  const part = `${out}.part`
+  const began = await $.clock.now()
+  let problem = 'no answer'
+  try {
+    const done = await $.process.run(FISH_ARGV, {
+      stdin: fishConfig({ key, model: fishModel(), voice: opts.fishVoice, text, out: part }),
+      timeoutMs: (FISH_TIMEOUT_S + 5) * 1000,
+    })
+    const status = done.stdout.trim()
+    if (done.exitCode === 0 && status === '200') {
+      await $.fs.rename(part, out)
+      lastRender.fish = { ms: (await $.clock.now()) - began, chars: text.length }
+      return null
+    }
+    // A cut transfer still reports 200: it is curl's exit code that says so.
+    problem = status === '200' ? 'the download was cut short' : fishProblem(status)
+  } catch {
+    // curl could not run, or the file could not be renamed
+  }
+  await $.fs.remove(part).catch(() => undefined)
+  return problem
+}
+
+/** Fish Audio's 1x clip of item `i`; null when it failed (Kokoro then renders the item). */
+async function fishBase($: Engine, b: Briefing, i: number, script: string): Promise<string | null> {
+  const dir = await clipDir($)
+  const voice = fishVoiceTag(fishModel(), opts.fishVoice)
+  const out = baseClipPath(dir, b.id, i, voice, script)
+  if (await exists($, out)) return out
+  const wav = baseClipPath(dir, b.id, i, voice, script, 'wav')
+  if (!(await exists($, wav))) {
+    if (fishFailures >= 2) return null
+    // curl does not make the folder (Kokoro's helper does)
+    await $.process.run(['/bin/mkdir', '-p', `${dir}/clips`], { timeoutMs: 10000 })
+    const problem = await fishRender($, script, wav)
+    if (problem !== null) {
+      fishFailures++
+      if (!hasToastedFish) {
+        hasToastedFish = true
+        $.ui.toast(`Fish Audio failed (${problem}); using Kokoro.`)
+      }
+      return null
+    }
+    fishFailures = 0
+  }
+  return encodeOpus($, wav, out)
+}
+
+const renderText = (e: VoiceEngine): string => {
+  const r = lastRender[e]
+  return r === undefined ? '' : ` Last ${e === 'fish' ? 'Fish' : 'Kokoro'} clip: ${(r.ms / 1000).toFixed(1)} s for ${r.chars} characters.`
+}
+
+const VOICE_USAGE = 'use /reentry voice kokoro, /reentry voice fish (free model) or /reentry voice fish s3-pro (billed).'
+
+/** What `/reentry` takes after its name (the typeahead hint, and the answer to a word it does not know). */
+export const REENTRY_ARGS = '[show|stop|setup|voice [kokoro|fish [s3-pro]]|ask [question]]'
+
+/** `/reentry voice [kokoro|fish [model]]`: switches the voice (kept across sessions), or says which is in use. */
+export async function voiceCommand($: Engine, args: string): Promise<string> {
+  const [arg = '', model, ...more] = args.toLowerCase().split(/\s+/)
+  const timings = renderText('fish') + renderText('kokoro')
+  if (arg === '') {
+    const now = await voiceEngine($)
+    return `Voice: ${now}${now === 'fish' ? ` (${fishModel()})` : ''}. To switch, ${VOICE_USAGE}${timings}`
+  }
+  if (!isVoiceEngine(arg) || more.length > 0 || (model !== undefined && (arg !== 'fish' || !isFishModel(model)))) return `Unknown voice: ${VOICE_USAGE}`
+  if (arg === 'fish' && (await fishApiKey($)) === '') {
+    return `No Fish Audio API key. Set the fishApiKey option, or run: security add-generic-password -a "$USER" -s ${FISH_KEYCHAIN_ITEM} -w`
+  }
+  const before = await voiceEngine($)
+  // A bare `fish` is the configured model (the free one by default): the billed one has to be named or configured.
+  const want = arg === 'fish' ? (model ?? (isFishModel(opts.fishModel) ? opts.fishModel : 's3-pro-free')) : fishModel()
+  const isChange = before !== arg || want !== fishModel()
+  if (arg === 'fish') fishModelNow = want
+  engineNow = arg
+  fishFailures = 0
+  hasToastedFish = false
+  await $.store.set('voiceEngine', arg)
+  if (arg === 'fish') await $.store.set('fishModel', want)
+  if (isChange) {
+    // The other voice's clips differ in length: a position in one means nothing in the other.
+    inflight = new Map()
+    const st = await read($, statusA)
+    const isActive = isActivePhase(st.phase) || st.phase === 'paused'
+    reading = null
+    stopPlayback()
+    if (isActive) await setStatus($, { phase: 'ready', position: 0, message: '', reading: null, part: null })
+  }
+  return arg === 'fish'
+    ? `Voice: Fish Audio (${fishModel()}). Briefing texts, answers and messages read aloud are now sent to api.fish.audio.`
+    : 'Voice: Kokoro, rendered on this Mac.'
+}
+
+/** The 1x clip of item `i`: Fish Audio when chosen, else (or when it failed) Kokoro. */
 async function synthesizeBase($: Engine, b: Briefing, i: number, isWanted: () => boolean): Promise<Clip> {
+  const item = b.items[i]
+  if (item === undefined) return null
+  if ((await voiceEngine($)) === 'fish') {
+    if (!isWanted()) return SUPERSEDED
+    const clip = await fishBase($, b, i, item.script).catch(() => null)
+    if (clip !== null) return clip
+    if (!isWanted()) return SUPERSEDED
+  }
+  return kokoroBase($, b, i, isWanted)
+}
+
+/** Kokoro's 1x clip of item `i`: the server first, the one-shot synth.py as fallback. */
+async function kokoroBase($: Engine, b: Briefing, i: number, isWanted: () => boolean): Promise<Clip> {
   const item = b.items[i]
   if (item === undefined) return null
   const dir = await clipDir($)
@@ -760,6 +935,7 @@ async function synthesizeBase($: Engine, b: Briefing, i: number, isWanted: () =>
   // Kokoro writes WAV; it is encoded to Opus. A WAV left by an earlier version (same name) is reused.
   const wav = baseClipPath(dir, b.id, i, opts.voice, item.script, 'wav')
   if (!(await exists($, wav))) {
+    const began = await $.clock.now()
     const viaServer = await serverRender($, item.script, wav, isWanted)
     if (viaServer === null) return SUPERSEDED // dropped before it started
     if (!(viaServer && (await exists($, wav)))) {
@@ -771,6 +947,7 @@ async function synthesizeBase($: Engine, b: Briefing, i: number, isWanted: () =>
       })
       if (done.exitCode !== 0 || parseSynthOutput(done.stdout) === null) return null
     }
+    lastRender.kokoro = { ms: (await $.clock.now()) - began, chars: item.script.length }
   }
   return encodeOpus($, wav, out)
 }
@@ -811,7 +988,10 @@ async function stretchClip($: Engine, b: Briefing, i: number, base: string, rate
   const dir = await clipDir($)
   // A WAV base (ffmpeg could not encode) is stretched to WAV.
   const ext = base.endsWith('.wav') ? 'wav' : 'm4a'
-  const out = clipPath(dir, b.id, i, rate, opts.voice, item.script, ext)
+  // Named after the voice the base was rendered with (Kokoro stands in when Fish fails).
+  const fish = fishVoiceTag(fishModel(), opts.fishVoice)
+  const isFish = base === baseClipPath(dir, b.id, i, fish, item.script, ext)
+  const out = clipPath(dir, b.id, i, rate, isFish ? fish : opts.voice, item.script, ext)
   if (await exists($, out)) return out
   const part = `${out}.part`
   try {
@@ -952,13 +1132,26 @@ function endReading(): void {
 }
 
 /** Plays from item `from`; `offset` (base-clip seconds, already backtracked) starts the first item mid-way. */
-async function playFrom($: Engine, from: number, offset = 0): Promise<void> {
+async function playFrom($: Engine, from: number, offset = 0, part = 0): Promise<void> {
   reading = null
   const { gen, abort } = beginPlay()
   const b = await read($, briefingA)
   if (b === null) return
   await markBriefed($, briefedToken(b))
-  await playLoop($, { b, gen, abort, from, offset, hold: null })
+  // Kokoro plays a sentence run, also of one-sentence items, so the pane can highlight each.
+  const isSplit = await isBySentence($)
+  if (gen !== playGen) return
+  if (!isSplit) await playLoop($, { b, gen, abort, from, offset, hold: null })
+  else {
+    const split = sentenceBriefing(b)
+    const at = placeIndex(split.places, Math.max(0, Math.min(from, b.items.length - 1)), part)
+    await playLoop($, { b: split.b, gen, abort, from: at, offset, hold: null, sentences: { id: b.id, places: split.places } })
+  }
+}
+
+/** Kokoro renders and plays sentence by sentence; Fish Audio (a request per clip) whole items. */
+async function isBySentence($: Engine): Promise<boolean> {
+  return (await voiceEngine($)) === 'kokoro'
 }
 
 /** The text of a question's original message as the pane shows it: the transcript row, else the stored excerpt. */
@@ -1006,19 +1199,21 @@ async function playAnswer($: Engine, index: number, part = 0, offset = 0): Promi
   const { gen, abort } = beginPlay()
   const b = await read($, briefingA)
   const qa = followUpAt(b, index)
-  const parts = qa === undefined ? [] : speechParts(qa.answer)
+  const isSplit = await isBySentence($)
+  const whole = qa === undefined ? [] : speechParts(qa.answer)
+  const parts = isSplit ? whole.flatMap(sentences) : whole
   if (gen !== playGen) return
   if (b === null || qa === undefined || parts.length === 0) {
     await setStatus($, { phase: 'ready', index, message: '', position: 0, reading: null, part: null })
     return
   }
   const from = Math.max(0, Math.min(part, parts.length - 1))
-  await playLoop($, { b: answerBriefing(b, qa, parts), gen, abort, from, offset, hold: { index, isReading: false } })
+  await playLoop($, { b: answerBriefing(b, qa, parts), gen, abort, from, offset, hold: { index, isReading: false }, ...(isSplit ? { sentences: { id: b.id, places: null } } : {}) })
 }
 
 /** Plays position `index` of `b`: a brief item (and on from there), or a follow-up answer from part `part`. */
 function playPosition($: Engine, b: Briefing, index: number, offset = 0, part = 0): Promise<void> {
-  return followUpAt(b, index) !== undefined ? playAnswer($, index, part, offset) : playFrom($, index, offset)
+  return followUpAt(b, index) !== undefined ? playAnswer($, index, part, offset) : playFrom($, index, offset, part)
 }
 
 /** One run of the play loop: the briefing (or one derived to read a message or an answer), its gen and abort. */
@@ -1034,6 +1229,22 @@ type PlayRun = {
    * `isReading`) or a follow-up answer. See playLoop.
    */
   hold: { index: number; isReading: boolean } | null
+  /**
+   * Set when `b` holds one item per sentence: the next ones are rendered ahead and each
+   * starts as the one before ends (see playClip). `id` is the real briefing's; `places`
+   * says which item each sentence is from (null for an answer: `hold` says it).
+   */
+  sentences?: { id: string; places: Place[] | null }
+}
+
+/** Sentences rendered ahead of the one playing: a short one can be over before a long one is ready. */
+const SENTENCES_AHEAD = 2
+/** The pause between two items of a sentence run, on top of the silence in the clips. */
+const ITEM_PAUSE_S = 0.35
+
+/** Starts the clips after item `i`, so they are ready in time. */
+function prefetch($: Engine, b: Briefing, i: number, rate: number, gen: number, ahead: number): void {
+  for (let n = i + 1; n <= i + ahead && n < b.items.length; n++) void ensureClip($, b, n, rate, gen)
 }
 
 /** What is played for one item: a clip or a tail as base64, or null for the system voice. */
@@ -1042,7 +1253,7 @@ type ItemAudio = { base64: string | null; mime: string; playRate: number; playOf
 type AudioSignal = 'stop' | 'skip'
 
 /** A resume mid-item: the tail of the base clip from `startOff`; null when there is none (play the whole clip). */
-async function tailAudio($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal | null> {
+async function tailAudio($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number, ahead: number): Promise<ItemAudio | AudioSignal | null> {
   let audio: ItemAudio | null = null
   const base = await ensureBase($, b, i, () => gen === playGen)
   if (gen !== playGen) return 'stop'
@@ -1053,19 +1264,19 @@ async function tailAudio($: Engine, b: Briefing, i: number, startOff: number, ra
     // Opus `.m4a`, or WAV when ffmpeg cannot encode Opus.
     if (tail !== null) audio = { base64: tail.base64, mime: mimeOf(tail.path), playRate: rate, playOffset: startOff }
   }
-  if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
+  prefetch($, b, i, rate, gen, ahead)
   return audio
 }
 
 /** The whole clip of item `i` at `rate` (the base clip when the stretch failed); base64 null when there is none. */
-async function clipAudio($: Engine, b: Briefing, i: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal> {
+async function clipAudio($: Engine, b: Briefing, i: number, rate: number, gen: number, ahead: number): Promise<ItemAudio | AudioSignal> {
   cur = { index: i, offset: 0, rate, startedAt: null }
   // A shared request begun for an earlier play may have been dropped as superseded: ask again.
   let path = await ensureClip($, b, i, rate, gen)
   if (path === SUPERSEDED && gen === playGen) path = await ensureClip($, b, i, rate, gen)
   if (gen !== playGen) return 'stop'
   // Prefetch the next item: its base clip and its clip at the current rate.
-  if (i + 1 < b.items.length) void ensureClip($, b, i + 1, rate, gen)
+  prefetch($, b, i, rate, gen, ahead)
   if (path === null || path === SUPERSEDED) return { base64: null, mime: 'audio/wav', playRate: rate, playOffset: 0 }
   // A failed stretch plays the base clip: that is 1x whatever was asked.
   const playRate = path.includes('-base-') ? 1 : rate
@@ -1073,12 +1284,12 @@ async function clipAudio($: Engine, b: Briefing, i: number, rate: number, gen: n
 }
 
 /** The audio for item `i`: a tail when resuming mid-item (`startOff` > 0), else the whole clip. */
-async function audioFor($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number): Promise<ItemAudio | AudioSignal> {
+async function audioFor($: Engine, b: Briefing, i: number, startOff: number, rate: number, gen: number, ahead: number): Promise<ItemAudio | AudioSignal> {
   if (startOff > 0) {
-    const tail = await tailAudio($, b, i, startOff, rate, gen)
+    const tail = await tailAudio($, b, i, startOff, rate, gen, ahead)
     if (tail !== null) return tail
   }
-  return clipAudio($, b, i, rate, gen)
+  return clipAudio($, b, i, rate, gen, ahead)
 }
 
 /** Plays the clip, or speaks `script` with the system voice when there is none (a toast says why, once). */
@@ -1097,6 +1308,27 @@ async function playOrSpeak($: Engine, audio: ItemAudio, script: string, signal: 
 }
 
 /**
+ * Plays a sentence that another follows: resolves when the next should start, not when the
+ * player is done. afplay takes about 0.9 s more than the clip lasts, the same for every
+ * clip, so starting them one clip length apart plays them back to back (clips may overlap).
+ * A clip of unknown length (or the system voice) is waited for.
+ */
+async function playClip($: Engine, audio: ItemAudio, script: string, signal: AbortSignal, pause: number): Promise<void> {
+  const secs = audio.base64 === null ? null : clipSeconds(audio.base64)
+  const played = playOrSpeak($, audio, script, signal)
+  if (secs === null) return played
+  const timer = new AbortController()
+  const next = $.clock.sleep((secs + pause) * 1000, { signal: timer.signal }).catch(() => undefined)
+  try {
+    // A clip that cannot play rejects at once. An abort ends it early: the loop sees the new gen.
+    await Promise.race([played.then(() => next), next])
+  } finally {
+    timer.abort()
+    played.catch(() => undefined)
+  }
+}
+
+/**
  * The play loop over `b.items` from `from`. When `hold` is set, `b` is derived from position
  * `hold.index` (an item's message for `t`, or a follow-up answer): the status keeps showing
  * that position (`part` says which part of an answer plays; `reading` which part of a
@@ -1106,27 +1338,45 @@ async function playLoop($: Engine, run: PlayRun): Promise<void> {
   const { b, gen, abort, hold } = run
   let i = Math.max(0, Math.min(run.from, b.items.length - 1))
   let off = run.offset
+  const places = run.sentences?.places ?? null
+  let shownBefore = -1
   while (gen === playGen && i < b.items.length) {
     const item = b.items[i] as Briefing['items'][number]
-    const shown = hold?.index ?? i
+    const place = places?.[i]
+    const shown = hold?.index ?? place?.item ?? i
     const part = hold?.isReading === true ? { part: i + 1, parts: b.items.length } : null
-    const answerPart = hold !== null && !hold.isReading ? i : null
-    await setStatus($, { phase: 'synthesizing', index: shown, message: '', position: 0, reading: part, part: answerPart })
+    const answerPart = hold !== null && !hold.isReading ? i : (place?.part ?? null)
+    // The next sentence of the same text: still playing, the pane does not flicker.
+    const isGoingOn = run.sentences !== undefined && shown === shownBefore
+    shownBefore = shown
+    // `part` is where a resume starts; `spoken` (the highlight) moves when the audio starts.
+    await setStatus($, {
+      phase: isGoingOn ? 'playing' : 'synthesizing',
+      index: shown,
+      message: '',
+      position: 0,
+      reading: part,
+      part: answerPart,
+      ...(isGoingOn ? {} : { spoken: null }),
+    })
     const rate = speed
     const startOff = off
     off = 0
     cur = { index: i, offset: startOff, rate, startedAt: null }
-    const audio = await audioFor($, b, i, startOff, rate, gen)
+    const audio = await audioFor($, b, i, startOff, rate, gen, run.sentences === undefined ? 1 : SENTENCES_AHEAD)
     if (audio === 'stop') return
     if (audio === 'skip') {
       i++
       continue
     }
     if (gen !== playGen) return
-    await setStatus($, { phase: 'playing', index: shown, reading: part })
+    const spoken = hold === null && place !== undefined ? { index: shown, part: place.part } : null
+    if (!isGoingOn || spoken !== null) await setStatus($, { phase: 'playing', index: shown, reading: part, spoken })
     cur = { index: i, offset: audio.playOffset, rate: audio.playRate, startedAt: await $.clock.now() }
     try {
-      await playOrSpeak($, audio, item.script, abort.signal)
+      if (run.sentences !== undefined && i + 1 < b.items.length) {
+        await playClip($, audio, item.script, abort.signal, place?.isLast === true ? ITEM_PAUSE_S : 0)
+      } else await playOrSpeak($, audio, item.script, abort.signal)
     } catch (err) {
       if (hold?.isReading === true) reading = null
       await setStatus($, { phase: 'error', message: `Playback failed: ${String(err)}`, reading: null })
@@ -1135,7 +1385,7 @@ async function playLoop($: Engine, run: PlayRun): Promise<void> {
     if (gen !== playGen) return
     // Played to its end (a pause or skip bumps playGen first): the user heard it. Only
     // brief items count (heard indexes items; a message or an answer is not one).
-    if (hold === null) void markHeard($, b.id, [i]).catch(() => undefined)
+    if (hold === null && place?.isLast !== false) void markHeard($, run.sentences?.id ?? b.id, [shown]).catch(() => undefined)
     i++
   }
   if (gen === playGen) {
@@ -1145,7 +1395,7 @@ async function playLoop($: Engine, run: PlayRun): Promise<void> {
       if (hold.isReading) reading = null
       await setStatus($, { phase: 'ready', index: hold.index, message: '', position: 0, reading: null, part: null })
     } else {
-      await setStatus($, { phase: 'ready', index: Math.max(0, b.items.length - 1), message: 'Done.', reading: null })
+      await setStatus($, { phase: 'ready', index: places?.[places.length - 1]?.item ?? Math.max(0, b.items.length - 1), message: 'Done.', reading: null, part: null })
     }
   }
 }
@@ -1646,8 +1896,8 @@ async function startControl($: Engine, block: string): Promise<void> {
 export async function start($: Engine): Promise<void> {
   await $.command.register({
     name: 'reentry',
-    description: 'Spoken re-entry briefing of what is waiting on you ("show" reopens the pane without a new briefing, "stop" to stop, "setup" to check the voice setup, "ask [question]" to ask the briefer)',
-    argumentHint: '[show|stop|setup|ask [question]]',
+    description: 'Spoken re-entry briefing of what is waiting on you ("show" reopens the pane without a new briefing, "stop" to stop, "setup" to check the voice setup, "voice" to switch between Kokoro and Fish Audio, "ask [question]" to ask the briefer)',
+    argumentHint: REENTRY_ARGS,
   })
   // Playback is afplay: macOS only. Elsewhere nothing starts (no driver, no polling).
   isUnsupported = isUnsupportedPlatform((await $.session.info()).platform)

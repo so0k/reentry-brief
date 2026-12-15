@@ -145,6 +145,8 @@ export type Opts = {
   clips?: Record<string, number>
   /** Answers every process.run but rex (stdin is then not recorded). */
   run?: (argv: string[]) => { exitCode?: number; stdout?: string; stderr?: string }
+  /** Awaited before a process.run is answered (a slow render); undefined = answer at once. */
+  gate?: (argv: string[], stdin: string) => Promise<void> | undefined
   /** fs.stat size for a path; null = ENOENT; undefined = the default rules. */
   stat?: (path: string) => number | null | undefined
   /** No voice setup (venv, models) on this machine. */
@@ -163,6 +165,8 @@ export type Opts = {
   complete?: (prompt: string) => unknown
   /** audio.play stays pending until its entry in `releases` is called. */
   holdPlay?: boolean
+  /** What reading a clip file gives, base64 (default: a stub with no readable length). */
+  clip?: string
   /** audio.play is denied with this reason (the plugin's call rejects). */
   playFails?: string
   /** What $.store holds at start. */
@@ -240,7 +244,7 @@ export function rig(on: On, o: Opts = {}): Rig {
     const args = e as { as?: string; path?: string }
     if (args.path?.endsWith('.taking')) return { value: taken }
     if (args.path?.includes('/control/')) return { value: o.control?.() ?? '' }
-    return args.as === 'bytes' ? { value: { base64: 'UklGRg==' } } : { value: cur() }
+    return args.as === 'bytes' ? { value: { base64: o.clip ?? 'UklGRg==' } } : { value: cur() }
   })
   on('env.get', (_, e) => ({ value: (e as { name?: string }).name === 'HOME' ? '/home/me' : undefined }))
   on('process.hookEnv', () => ({ value: { CLAUDE_PLUGIN_DATA: '/data' } }))
@@ -250,7 +254,7 @@ export function rig(on: On, o: Opts = {}): Rig {
     if (o.complete) return { value: o.complete(prompt) as never }
     return { value: { isAnswered: true, text: o.summary ?? SUMMARY, usage: USAGE } }
   })
-  on('process.run', (_, e) => {
+  on('process.run', async (_, e) => {
     const args = e as { argv?: string[]; init?: { stdin?: string; env?: Record<string, string> } }
     if (args.argv?.[0] === 'rex') {
       // Engine focus is unknown in tests, so the mod falls back to polling rex.
@@ -266,6 +270,7 @@ export function rig(on: On, o: Opts = {}): Rig {
     }
     r.argvs.push(args.argv ?? [])
     r.envs.push((args.init as { env?: Record<string, string> } | undefined)?.env ?? {})
+    await o.gate?.(args.argv ?? [], args.init?.stdin ?? '')
     if (o.run) return { value: { ...DONE, stdout: '', ...o.run(args.argv ?? []) } }
     r.stdins.push(args.init?.stdin ?? '')
     if (args.argv?.[0]?.endsWith('ffmpeg') && o.ffmpegFails) return { value: { ...DONE, exitCode: 1, stdout: '', stderr: 'boom' } }

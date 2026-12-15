@@ -635,6 +635,112 @@ export function readingBriefing(b: Briefing, index: number, parts: readonly stri
   }
 }
 
+/** A sentence shorter than this is spoken together with the next one (or the one before, at the end). */
+export const SENTENCE_MIN = 25
+
+/**
+ * `text` in sentences, each rendered and played on its own so the first is heard soon.
+ * Cuts only where a new sentence clearly starts (a capital or a digit after the stop), so
+ * "e.g. this" and "0.7.0" stay whole. No word is lost.
+ */
+export function sentences(text: string): string[] {
+  const out: string[] = []
+  let cur = ''
+  for (const s of text.trim().split(/(?<=[.!?]["')\]]*)\s+(?=["'(\[]?[\p{Lu}\p{N}])/u)) {
+    cur = cur === '' ? s : `${cur} ${s}`
+    if (cur.length >= SENTENCE_MIN) {
+      out.push(cur)
+      cur = ''
+    }
+  }
+  if (cur !== '') {
+    const last = out.pop()
+    out.push(last === undefined ? cur : `${last} ${cur}`)
+  }
+  return out
+}
+
+/**
+ * `text` as the pane draws it, in spans that join back to exactly `text`: one per sentence
+ * (as `sentences` cuts it) and the whitespace between them. `current` marks the sentence
+ * being spoken, also when the text is one sentence; none when it is null or out of range.
+ */
+export function sentenceSpans(text: string, current: number | null): { text: string; isCurrent: boolean }[] {
+  const counts = sentences(text).map(s => s.split(/\s+/).length)
+  const isMarked = (n: number): boolean => n === current
+  // Words with the whitespace after them; leading whitespace is a span of its own.
+  const lead = /^\s*/.exec(text)?.[0] ?? ''
+  const words = text.slice(lead.length).match(/\S+\s*/g) ?? []
+  const spans: { text: string; isCurrent: boolean }[] = lead === '' ? [] : [{ text: lead, isCurrent: false }]
+  let w = 0
+  counts.forEach((count, n) => {
+    const own = words.slice(w, w + count).join('')
+    w += count
+    const body = own.trimEnd()
+    spans.push({ text: body, isCurrent: isMarked(n) })
+    if (body.length < own.length) spans.push({ text: own.slice(body.length), isCurrent: false })
+  })
+  // Nothing is dropped, whatever the split did.
+  if (w < words.length) spans.push({ text: words.slice(w).join(''), isCurrent: false })
+  return spans
+}
+
+/** The sentence of item `index` the pane highlights: the one heard while playing, the one a resume starts in while paused. */
+export function spokenSentence(st: Status, items: number): number | null {
+  if (st.index >= items || st.reading) return null
+  if (st.phase === 'playing') return st.spoken?.index === st.index ? st.spoken.part : null
+  if (st.phase === 'paused') return st.part ?? null
+  return null
+}
+
+/** Where a sentence of a sentence run comes from: the item, which sentence of it, and whether it is its last. */
+export type Place = { item: number; part: number; isLast: boolean }
+
+/**
+ * `b` with one item per sentence (an id of its own, `<id>-s`; clips start with `<id>-s-`),
+ * also when every item is one sentence, so each has a place the pane can highlight. An item
+ * with no sentence (an empty script) stays one item of its own, so none is lost.
+ */
+export function sentenceBriefing(b: Briefing): { b: Briefing; places: Place[] } {
+  const places: Place[] = []
+  const items: Item[] = []
+  b.items.forEach((it, item) => {
+    const split = sentences(it.script)
+    const parts = split.length > 0 ? split : [it.script]
+    parts.forEach((script, part) => {
+      items.push({ ...it, script })
+      places.push({ item, part, isLast: part === parts.length - 1 })
+    })
+  })
+  return { b: { ...b, id: `${b.id}-s`, items }, places }
+}
+
+/** Index in `places` of sentence `part` of item `item` (held inside the item). */
+export function placeIndex(places: readonly Place[], item: number, part: number): number {
+  const first = places.findIndex(p => p.item === item)
+  if (first < 0) return Math.max(0, places.length - 1)
+  const count = places.filter(p => p.item === item).length
+  return first + Math.max(0, Math.min(part, count - 1))
+}
+
+/** Seconds of audio in a base64 clip, WAV or MP4 (the movie header); null when it does not parse. */
+export function clipSeconds(base64: string): number | null {
+  const wav = wavSeconds(base64)
+  if (wav !== null) return wav
+  try {
+    const bin = atob(base64)
+    const at = bin.lastIndexOf('mvhd')
+    if (at < 0 || bin.charCodeAt(at + 4) !== 0) return null // version 0: 32-bit times
+    const u32 = (o: number): number =>
+      ((bin.charCodeAt(o) << 24) | (bin.charCodeAt(o + 1) << 16) | (bin.charCodeAt(o + 2) << 8) | bin.charCodeAt(o + 3)) >>> 0
+    const scale = u32(at + 16)
+    const secs = u32(at + 20) / scale
+    return scale > 0 && secs > 0 && Number.isFinite(secs) ? secs : null
+  } catch {
+    return null
+  }
+}
+
 /** "First asked (row 40, 3 check-ins ago):" */
 export const originLabel = (firstRow: number, checkIns: number): string =>
   `First asked (row ${firstRow}, ${checkIns <= 0 ? 'since your last prompt' : `${plural(checkIns, 'check-in')} ago`}):`
@@ -838,4 +944,5 @@ export const HELP_LINES: readonly string[] = [
   'Above a question dialog the strip is click-only.',
   '/reentry or ctrl+x v starts a briefing.',
   '/reentry show reopens the pane, no new briefing.',
+  '/reentry voice: Kokoro or Fish Audio.',
 ]

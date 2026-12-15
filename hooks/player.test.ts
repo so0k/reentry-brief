@@ -165,6 +165,7 @@ test('help lists every key with its icon, the presets, the click-only strip and 
   expect(help).toMatch(/wraps to 1×/)
   expect(help).toMatch(/click-only/)
   expect(help).toMatch(/\/reentry or ctrl\+x v/)
+  expect(help).toMatch(/\/reentry voice/)
   expect(cellWidth('\u{1f53d}')).toBe(2)
   expect(cellWidth('◀')).toBe(1)
 })

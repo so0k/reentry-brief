@@ -951,3 +951,14 @@ test('a opens the ask dialog; the typed question is answered; l reads the answer
   expect(r.played.length + r.speaks.length).toBeGreaterThan(before)
   await ui.unmount()
 })
+
+test('/reentry with an unknown word answers with the usage and writes no briefing', async ($, on) => {
+  const r = rig(on)
+  await start($)
+  const said = JSON.stringify(await reentry($, 'shwo'))
+  expect(said).toContain('Unknown: /reentry shwo')
+  expect(said).toContain('voice [kokoro|fish [s3-pro]]')
+  await settle()
+  expect(r.prompts).toEqual([])
+  expect(r.mem['history:sess-1']).toBeUndefined()
+})
