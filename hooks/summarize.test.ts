@@ -1,7 +1,7 @@
 import { expect, test } from 'claude-code/testing'
 import { buildDigest } from './digest'
 import { buildBriefing, buildItems } from './player'
-import { SUMMARY_SCHEMA, SYSTEM, askBriefer, buildAskPrompt, buildPrompt, fallbackSummary, heardItems, parseSummary, pickPrevious, previousSection, summarize, usageText } from './summarize'
+import { SUMMARY_SCHEMA, SYSTEM, askBriefer, buildAskPrompt, buildPrompt, failureLogLine, failureText, fallbackSummary, heardItems, looksCutOff, parseSummary, pickPrevious, previousSection, summarize, usageText } from './summarize'
 
 const rows = [
   { role: 'user' as const, text: 'Add caching', uuid: 'u1' },
@@ -201,4 +201,90 @@ test('the briefer prompt forbids the phrases the user found noise: still open, c
   expect(SYSTEM).toContain('Do not say it is still open, carried over, or from a previous briefing')
   expect(SYSTEM).toContain('Never mention how long a question has waited')
   expect(SYSTEM).toContain('never "needs a yes or no"')
+})
+
+// ---- the failure record of a fallback (why the summary is unavailable) -------------
+
+const fakeReply = (out: unknown) => ({ model: { complete: async () => out as never } })
+const U = (output: number) => ({ input_tokens: 10, output_tokens: output, cache_read_input_tokens: 20, cache_creation_input_tokens: 30 })
+
+test('failure: an API error keeps status, error, usage and model', async () => {
+  const out = await summarize(fakeReply({ isAnswered: false, reason: 'api-error', status: 529, error: 'overloaded', usage: U(0), model: 'claude-haiku-x' }), digest, 'haiku')
+  expect(out.isFallback).toBe(true)
+  expect(out.failure).toEqual({
+    kind: 'api-error', status: 529, error: 'overloaded', usage: U(0), model: 'claude-haiku-x', maxTokens: 32000, digestChars: digest.text.length,
+  })
+  expect(failureText(out.failure)).toBe('API error 529 (overloaded)')
+  const none = await summarize(fakeReply({ isAnswered: false, reason: 'api-error', status: null, error: 'unknown', usage: U(0) }), digest, 'haiku')
+  expect(failureText(none.failure)).toBe('API error, no response (unknown)')
+})
+
+test('failure: an empty reply', async () => {
+  const out = await summarize(fakeReply({ isAnswered: false, reason: 'empty-reply', usage: U(9919), model: 'm' }), digest, 'haiku')
+  expect(out.failure).toMatchObject({ kind: 'empty-reply', usage: U(9919), model: 'm', maxTokens: 32000 })
+  expect(failureText(out.failure)).toBe('the reply was empty (9,919 tokens out)')
+  // An answered call whose text is blank counts as empty too, with its reply length.
+  const blank = await summarize(fakeReply({ isAnswered: true, text: '  ', usage: U(3), isSchemaApplied: true }), digest, 'haiku')
+  expect(blank.failure).toMatchObject({ kind: 'empty-reply', replyChars: 2, isSchemaApplied: true })
+})
+
+test('failure: an aborted call', async () => {
+  const out = await summarize(fakeReply({ isAnswered: false, reason: 'aborted', usage: U(0) }), digest, 'haiku')
+  expect(out.failure).toMatchObject({ kind: 'aborted', usage: U(0), maxTokens: 32000 })
+  expect(failureText(out.failure)).toBe('the call was aborted (timeout or cancel)')
+  expect(failureText(out.failure && { ...out.failure, ms: 120004 })).toBe('the call was aborted after 120 s (timeout or cancel)')
+})
+
+test('failure: the call throws; the message is kept, capped', async () => {
+  const out = await summarize({ model: { complete: async () => { throw new Error(`refused: ${'x'.repeat(1000)}`) } } }, digest, 'haiku')
+  expect(out.failure?.kind).toBe('threw')
+  expect(out.failure?.message?.startsWith('Error: refused: xxx')).toBe(true)
+  expect((out.failure?.message ?? '').length).toBeLessThanOrEqual(300)
+  expect(out.failure?.usage).toBeUndefined()
+  expect(failureText(out.failure)).toMatch(/^the call failed: Error: refused: x+\.\.\.$/)
+  expect(failureText(out.failure).length).toBeLessThanOrEqual(120)
+})
+
+test('failure: an unparsable reply that never closes its object looks cut off; a capped tail is kept', async () => {
+  const cut = `{"headline":"Work is going well","questions":[{"label":"Cache","script":"${'word '.repeat(200)}`
+  const out = await summarize(fakeReply({ isAnswered: true, text: cut, usage: U(9900), model: 'claude-haiku-x', isSchemaApplied: true }), digest, 'haiku')
+  expect(out.failure).toMatchObject({ kind: 'unparsable', looksCutOff: true, replyChars: cut.length, isSchemaApplied: true, usage: U(9900) })
+  expect(out.failure?.tail).toBe(cut.slice(-200))
+  expect(failureText(out.failure)).toBe('the answer looks cut off (9,900 tokens out)')
+  // Prose, or an object that closes but is broken JSON, is not called cut off.
+  for (const text of ['Sorry, I cannot do that.', '{"headline": oops}', '```json\n{"a":1,}\n```']) {
+    expect(looksCutOff(text)).toBe(false)
+    const o = await summarize(fakeReply({ isAnswered: true, text, usage: U(5) }), digest, 'haiku')
+    expect(o.failure).toMatchObject({ kind: 'unparsable', looksCutOff: false, replyChars: text.length })
+    expect(failureText(o.failure)).toBe(`the answer was not valid JSON (${text.length} chars)`)
+  }
+  expect(looksCutOff('```json\n{"a":"}{"')).toBe(true)
+  expect(looksCutOff('{"a":[1,2')).toBe(true)
+  // A high token count alone proves nothing: a complete answer is not called cut off.
+  expect(looksCutOff(GOOD)).toBe(false)
+})
+
+test('failure: JSON that parses but holds nothing usable; no tail is kept', async () => {
+  const text = '{"headline":"","updates":"","questions":[]}'
+  const out = await summarize(fakeReply({ isAnswered: true, text, usage: U(12) }), digest, 'haiku')
+  expect(out.failure).toMatchObject({ kind: 'unusable', replyChars: text.length })
+  expect(out.failure?.tail).toBeUndefined()
+  expect(failureText(out.failure)).toBe('the answer had no headline, questions or updates')
+})
+
+test('failure: a success records none; the log line holds numbers, not text', async () => {
+  const ok = await summarize(fakeReply({ isAnswered: true, text: GOOD, usage: U(40) }), digest, 'haiku')
+  expect(ok.isFallback).toBe(false)
+  expect(ok.failure).toBeUndefined()
+  expect('failure' in ok).toBe(false)
+  const cut = '{"headline":"SECRET conversation words'
+  const bad = await summarize(fakeReply({ isAnswered: true, text: cut, usage: U(9900), model: 'mm' }), digest, 'haiku')
+  const line = failureLogLine({ ...(bad.failure as NonNullable<typeof bad.failure>), ms: 1234 })
+  expect(line).toContain('kind=unparsable')
+  expect(line).toContain('looksCutOff=true')
+  expect(line).toContain('maxTokens=32000')
+  expect(line).toContain('ms=1234')
+  expect(line).toContain('out=9900')
+  expect(line).not.toContain('SECRET')
+  expect(failureText(undefined)).toBe('')
 })

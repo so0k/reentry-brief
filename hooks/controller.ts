@@ -61,7 +61,7 @@ import { FISH_ARGV, FISH_KEYCHAIN_ITEM, FISH_TIMEOUT_S, fishConfig, fishProblem,
 import type { VoiceEngine } from './fish'
 import { resolveFfmpeg, resolveModels, resolvePython } from './resolve'
 import type { Ffmpeg, Models, Python } from './resolve'
-import { QA_MAX, askBriefer, briefedToken, pickPrevious, summarize } from './summarize'
+import { QA_MAX, askBriefer, briefedToken, effortOf, failureLogLine, pickPrevious, summarize } from './summarize'
 import { loadRows } from './transcript'
 
 type Engine = EngineInterface
@@ -92,6 +92,8 @@ export const pendingA = atom({ plugin: 'reentry-brief', key: 'pending' } as cons
 
 export type Options = {
   model: string
+  /** `default` (none sent: the model's own) or a level; anything else counts as `default`. */
+  effort: string
   pythonPath: string
   ffmpegPath: string
   voice: string
@@ -106,6 +108,7 @@ export type Options = {
 }
 export const DEFAULTS: Options = {
   model: 'haiku',
+  effort: 'default',
   pythonPath: '', // '' = auto-detect (see resolve.ts)
   ffmpegPath: '',
   voice: 'am_michael',
@@ -626,12 +629,21 @@ async function computeOnce(
   const digest = buildDigest(rows, opts.maxDigestChars)
   // What the user took in of the last real briefing of an earlier point: the new one skips it.
   const previous = pickPrevious(history, key, lastBriefedKey)
-  const { summary, isFallback, usage } = await summarize($, digest, opts.model, undefined, dialog, previous, lastBriefedKey)
-  if (gen !== briefGen) return null
+  const askedAt = await $.clock.now()
+  const { summary, isFallback, usage, failure: failed } = await summarize($, digest, opts.model, undefined, dialog, previous, lastBriefedKey, effortOf(opts.effort))
   const now = await $.clock.now()
+  // Why the summary is unavailable: kept on the briefing (pane, stored history) and one
+  // debug-log line (`to: 'debug'` never reaches the transcript).
+  const failure = failed === undefined ? undefined : { ...failed, ms: now - askedAt }
+  if (failure !== undefined) $.ui.log(failureLogLine(failure), { to: 'debug' })
+  if (gen !== briefGen) return null
   const id = `${key.slice(0, 8)}${now.toString(36)}`
   const built = buildBriefing(id, key, summary, digest, isFallback, dialogId, now)
-  const briefing: Briefing = usage === undefined ? built : { ...built, usage }
+  const briefing: Briefing = {
+    ...built,
+    ...(usage !== undefined ? { usage } : {}),
+    ...(failure !== undefined ? { failure } : {}),
+  }
   endReading() // `t` may have been pressed while the summary was being written
   await commitBriefing($, briefing)
   await setStatus($, { phase: 'ready', index: 0, message: '', reading: null })
@@ -1700,7 +1712,7 @@ async function onAsk($: Engine, raw: string): Promise<void> {
   let qa: QA
   try {
     const digest = buildDigest(await loadRows($), opts.maxDigestChars)
-    const got = await askBriefer($, digest, opts.model, asked, question)
+    const got = await askBriefer($, digest, opts.model, asked, question, undefined, effortOf(opts.effort))
     qa = { question, answer: got.answer, at: await $.clock.now(), ...(got.usage ? { usage: got.usage } : {}), ...(got.isError ? { isError: true } : {}) }
     await addQA($, asked.id, qa)
   } finally {

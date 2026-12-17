@@ -1,6 +1,6 @@
 import { promptsAfter } from './digest'
 import type { Digest, Role } from './digest'
-import type { Briefing, Dialog, QA, Usage } from '../types'
+import type { Briefing, Dialog, QA, SummaryFailure, Usage } from '../types'
 
 export type Question = {
   label: string
@@ -218,8 +218,8 @@ export function fallbackSummary(digest: Digest): Summary {
 }
 
 export type CompleteResult =
-  | { isAnswered: true; text: string; usage?: Usage }
-  | { isAnswered: false; reason: string; usage?: Usage }
+  | { isAnswered: true; text: string; usage?: Usage; model?: string; isSchemaApplied?: boolean }
+  | { isAnswered: false; reason: string; usage?: Usage; model?: string; status?: number | null; error?: string }
 
 /** The four counts, or undefined when the reply carried none. */
 export function usageOf(v: unknown): Usage | undefined {
@@ -254,6 +254,7 @@ type ModelCaller = {
         prompt: string | readonly { text: string; cache?: true }[]
         system?: string
         maxTokens?: number
+        effort?: Effort
         schema?: Record<string, unknown>
         timeoutMs?: number
       },
@@ -262,7 +263,59 @@ type ModelCaller = {
   }
 }
 
-/** One cheap model call; never throws. Falls back to the last Claude message. */
+/** A reasoning effort level, as `$.model.complete` takes it. */
+export type Effort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+const EFFORTS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max']
+
+/** The `effort` option as sent: one of the five levels, else undefined (`default` or unknown: none sent). */
+export function effortOf(v: unknown): Effort | undefined {
+  return typeof v === 'string' && EFFORTS.includes(v) ? (v as Effort) : undefined
+}
+
+/**
+ * maxTokens and timeoutMs of both calls (the briefing and a follow-up). The cap is a
+ * ceiling the model is not told about and thinking spends from it: a high one costs
+ * nothing unless used, and haiku and sonnet both take it, so it is no option. xhigh and
+ * max think longest: the most $.model.complete takes, and nine minutes, under the ten
+ * after which a provider ends such a request.
+ */
+export function callLimits(effort: Effort | undefined): { maxTokens: number; timeoutMs: number } {
+  return effort === 'xhigh' || effort === 'max' ? { maxTokens: 64000, timeoutMs: 540000 } : { maxTokens: 32000, timeoutMs: 240000 }
+}
+
+/** The reply's last characters kept on an unparsable reply, so a cut-off is recognisable. */
+export const FAILURE_TAIL_CHARS = 200
+const FAILURE_MESSAGE_CHARS = 300
+
+/**
+ * The reply opens a JSON object (a ```json fence allowed) and never closes it. There is
+ * no stop reason to read, so this is a guess that a reply ran out of tokens; a closed
+ * object that fails to parse, or prose, is never called cut off.
+ */
+export function looksCutOff(text: string): boolean {
+  const t = text.trim().replace(/^```[a-z]*\s*/i, '')
+  if (!t.startsWith('{')) return false
+  let depth = 0
+  let isInString = false
+  let isEscaped = false
+  for (const ch of t) {
+    if (isInString) {
+      if (isEscaped) isEscaped = false
+      else if (ch === '\\') isEscaped = true
+      else if (ch === '"') isInString = false
+    } else if (ch === '"') isInString = true
+    else if (ch === '{' || ch === '[') depth++
+    else if (ch === '}' || ch === ']') {
+      depth--
+      if (depth <= 0) return false
+    }
+  }
+  return depth > 0
+}
+
+const KNOWN_REASONS = new Set(['api-error', 'empty-reply', 'aborted'])
+
+/** One cheap model call; never throws. Falls back to the last Claude message and says why. */
 export async function summarize(
   $: ModelCaller,
   digest: Digest,
@@ -271,32 +324,105 @@ export async function summarize(
   dialog?: Dialog | null,
   previous?: Briefing | null,
   legacyToken = '',
-): Promise<{ summary: Summary; isFallback: boolean; usage?: Usage }> {
+  effort?: Effort,
+): Promise<{ summary: Summary; isFallback: boolean; usage?: Usage; failure?: SummaryFailure }> {
+  const { maxTokens, timeoutMs } = callLimits(effort)
+  // Recorded as sent: the same maxTokens, and the effort only when one went out.
+  const asked = effort !== undefined ? { effort } : {}
+  const base = { maxTokens, ...asked, digestChars: digest.text.length }
+  let failure: SummaryFailure
   try {
     const out = await $.model.complete(
       {
         model,
         system: SYSTEM,
         prompt: buildPrompt(digest, dialog, previous, legacyToken),
-        maxTokens: 8000,
+        maxTokens,
+        ...asked,
         schema: SUMMARY_SCHEMA,
-        timeoutMs: 120000,
+        timeoutMs,
       },
       { signal },
     )
-    if (out.isAnswered) {
-      const summary = parseSummary(
-        out.text,
-        digest.rows.length,
-        digest.rows.map(r => r.role),
-        dialogSection(dialog) !== '',
-      )
-      if (summary !== null) return { summary, isFallback: false, usage: usageOf(out.usage) }
+    const usage = usageOf(out.usage)
+    const known = {
+      ...(usage !== undefined ? { usage } : {}),
+      ...(typeof out.model === 'string' ? { model: out.model } : {}),
     }
-  } catch {
-    // fall through to the fallback
+    if (out.isAnswered) {
+      const answered = {
+        ...known,
+        ...(typeof out.isSchemaApplied === 'boolean' ? { isSchemaApplied: out.isSchemaApplied } : {}),
+        replyChars: out.text.length,
+        ...base,
+      }
+      const parsed = extractJson(out.text)
+      const summary = validateSummary(parsed, digest.rows.length, digest.rows.map(r => r.role), dialogSection(dialog) !== '')
+      if (summary !== null) return { summary, isFallback: false, usage }
+      if (out.text.trim() === '') failure = { kind: 'empty-reply', ...answered }
+      else if (parsed === null) {
+        failure = { kind: 'unparsable', ...answered, looksCutOff: looksCutOff(out.text), tail: out.text.slice(-FAILURE_TAIL_CHARS) }
+      } else failure = { kind: 'unusable', ...answered }
+    } else if (out.reason === 'api-error') {
+      failure = { kind: 'api-error', status: typeof out.status === 'number' ? out.status : null, error: typeof out.error === 'string' ? out.error : 'unknown', ...known, ...base }
+    } else if (KNOWN_REASONS.has(out.reason)) {
+      failure = { kind: out.reason as 'empty-reply' | 'aborted', ...known, ...base }
+    } else failure = { kind: 'other', reason: String(out.reason).slice(0, 60), ...known, ...base }
+  } catch (err) {
+    failure = { kind: 'threw', message: String(err).slice(0, FAILURE_MESSAGE_CHARS), ...base }
   }
-  return { summary: fallbackSummary(digest), isFallback: true }
+  return { summary: fallbackSummary(digest), isFallback: true, failure }
+}
+
+const grouped = (n: number): string => String(Math.round(n)).replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+const capped = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n)}...` : s)
+
+/** Why the summary is unavailable, in a few plain words for the pane ('' when unknown). */
+export function failureText(f: SummaryFailure | undefined): string {
+  if (f === undefined) return ''
+  const out = f.usage !== undefined ? ` (${grouped(f.usage.output_tokens)} tokens out)` : ''
+  switch (f.kind) {
+    case 'api-error':
+      return typeof f.status === 'number' ? `API error ${f.status} (${f.error ?? 'unknown'})` : `API error, no response (${f.error ?? 'unknown'})`
+    case 'empty-reply':
+      return `the reply was empty${out}`
+    case 'aborted':
+      return f.ms !== undefined
+        ? `the call was aborted after ${Math.round(f.ms / 1000)} s (timeout or cancel)`
+        : 'the call was aborted (timeout or cancel)'
+    case 'threw':
+      return `the call failed: ${capped(f.message ?? 'unknown error', 80)}`
+    case 'unparsable':
+      return f.looksCutOff
+        ? `the answer looks cut off${out !== '' ? out : ` (${grouped(f.replyChars ?? 0)} chars)`}`
+        : `the answer was not valid JSON (${grouped(f.replyChars ?? 0)} chars)`
+    case 'unusable':
+      return 'the answer had no headline, questions or updates'
+    default:
+      return `no reply (${f.reason ?? 'unknown'})`
+  }
+}
+
+/** One debug-log line: the numbers and kinds only, never reply or conversation text. */
+export function failureLogLine(f: SummaryFailure): string {
+  const u = f.usage
+  const parts = [
+    `kind=${f.kind}`,
+    f.status !== undefined ? `status=${f.status}` : '',
+    f.error !== undefined ? `error=${f.error}` : '',
+    f.reason !== undefined ? `reason=${f.reason}` : '',
+    f.looksCutOff !== undefined ? `looksCutOff=${f.looksCutOff}` : '',
+    f.model !== undefined ? `model=${f.model}` : '',
+    f.effort !== undefined ? `effort=${f.effort}` : '',
+    f.isSchemaApplied !== undefined ? `schema=${f.isSchemaApplied}` : '',
+    `maxTokens=${f.maxTokens}`,
+    f.ms !== undefined ? `ms=${Math.round(f.ms)}` : '',
+    f.replyChars !== undefined ? `replyChars=${f.replyChars}` : '',
+    `digestChars=${f.digestChars}`,
+    u !== undefined ? `in=${u.input_tokens} out=${u.output_tokens} cacheRead=${u.cache_read_input_tokens} cacheWrite=${u.cache_creation_input_tokens}` : '',
+    f.message !== undefined ? `message=${JSON.stringify(capped(f.message, 200))}` : '',
+  ]
+  return `summary unavailable: ${parts.filter(p => p !== '').join(' ')}`
 }
 
 // ---- follow-up questions to the briefer --------------------------------------------
@@ -342,10 +468,17 @@ export async function askBriefer(
   b: Briefing | null,
   question: string,
   signal?: AbortSignal,
+  effort?: Effort,
 ): Promise<{ answer: string; usage?: Usage; isError: boolean }> {
   try {
     const out = await $.model.complete(
-      { model, system: ASK_SYSTEM, prompt: buildAskPrompt(digest, b, question), maxTokens: 2000, timeoutMs: 90000 },
+      {
+        model,
+        system: ASK_SYSTEM,
+        prompt: buildAskPrompt(digest, b, question),
+        ...callLimits(effort),
+        ...(effort !== undefined ? { effort } : {}),
+      },
       { signal },
     )
     const usage = usageOf(out.usage)
