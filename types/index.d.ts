@@ -41,6 +41,47 @@ export type Briefing = {
   usage?: Usage
   /** Follow-up questions asked about this briefing, oldest first. */
   qa?: QA[]
+  /** Why the summary was unavailable (only on a fallback; absent on briefings stored before it was kept). */
+  failure?: SummaryFailure
+}
+
+/**
+ * How the summarizer call failed. `api-error`, `empty-reply` and `aborted` are the
+ * model call's own reasons (`other` keeps an unknown one in `reason`); `threw` the call
+ * rejected; `unparsable` the reply is not JSON; `unusable` it parsed but held nothing.
+ */
+export type SummaryFailureKind = 'api-error' | 'empty-reply' | 'aborted' | 'other' | 'threw' | 'unparsable' | 'unusable'
+
+/** What is known of a failed summarizer call. No conversation text but a capped `tail`. */
+export type SummaryFailure = {
+  kind: SummaryFailureKind
+  /** api-error: the HTTP status (null: no response arrived). */
+  status?: number | null
+  /** api-error: Claude Code's class of it (overloaded, rate_limit, ...). */
+  error?: string
+  /** other: the call's reason as given. */
+  reason?: string
+  /** threw: the error, capped. */
+  message?: string
+  usage?: Usage
+  /** Whether the answered request carried the schema. */
+  isSchemaApplied?: boolean
+  /** The model id the request resolved to. */
+  model?: string
+  /** maxTokens sent. */
+  maxTokens: number
+  /** The effort level sent (the `effort` option); absent when none was sent (`default`). */
+  effort?: 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+  /** How long the call took, in milliseconds (set by the controller). */
+  ms?: number
+  /** Characters in the reply text (answered calls). */
+  replyChars?: number
+  /** Characters of the digest sent. */
+  digestChars: number
+  /** unparsable: the reply opens a JSON object that never closes (a guess: there is no stop reason). */
+  looksCutOff?: boolean
+  /** unparsable: the reply's last ~200 characters (kept only in the local store). */
+  tail?: string
 }
 
 /** Token counts of one model call (the API's four counts). */

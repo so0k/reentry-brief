@@ -54,7 +54,7 @@ import {
   spokenSentence,
   stripPlan,
 } from './player'
-import { usageText } from './summarize'
+import { failureText, usageText } from './summarize'
 import type { Status, View } from '../types'
 
 // `claude plugin validate` reads atoms only where they are declared in the file
@@ -370,9 +370,9 @@ export const register: Register = (on, options) => {
     ) : (
       <Box flexDirection="column" overflowY="scroll" flexGrow={1}>
         <Text bold>{b.headline || 'Re-entry briefing'}</Text>
-        <Text dimColor>
+        <Text dimColor wrap="wrap">
           {st.phase}
-          {b.isFallback ? ' - summary unavailable' : ''}
+          {b.isFallback ? ` - summary unavailable${b.failure !== undefined ? `: ${failureText(b.failure)}` : ''}` : ''}
           {b.usage !== undefined ? ` \u00b7 briefer ${usageText(b.usage)}` : ''}
         </Text>
         {b.items.map((it, i) => (

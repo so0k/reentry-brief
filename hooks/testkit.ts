@@ -104,6 +104,8 @@ export const questionBriefing = (uuid: string, excerpt: string) => {
 export type Rig = {
   /** Each model.complete prompt, as String(prompt). */
   prompts: string[]
+  /** Each model.complete request without its prompt and system (model, maxTokens, effort, ...). */
+  requests: Record<string, unknown>[]
   /** stdin of each process.run (not with `Opts.run`). */
   stdins: string[]
   /** One entry per audio.play. */
@@ -179,7 +181,7 @@ export type Opts = {
 
 /** Stubs everything beneath the plugin; returns what the stubs saw. */
 export function rig(on: On, o: Opts = {}): Rig {
-  const r: Rig = { prompts: [], stdins: [], played: [], mimes: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], opened: [], fills: [], presses: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: Object.keys(o.clips ?? {}), written: new Set() }
+  const r: Rig = { prompts: [], requests: [], stdins: [], played: [], mimes: [], argvs: [], envs: [], speaks: [], removed: [], renamed: [], toasts: [], opened: [], fills: [], presses: [], serverLines: [], releases: [], mem: { ...(o.seed ?? {}) }, listing: Object.keys(o.clips ?? {}), written: new Set() }
   const cur = (): string => o.transcript ?? TRANSCRIPT
   on('command.register', () => ({ value: { command: 'reentry' } }))
   // The open panes: ui.open adds one, ui.close (the plugin's own close) removes it.
@@ -251,6 +253,10 @@ export function rig(on: On, o: Opts = {}): Rig {
   on('model.complete', (_, e) => {
     const prompt = String((e as { prompt?: string }).prompt)
     r.prompts.push(prompt)
+    const request = { ...(e as Record<string, unknown>) }
+    delete request.prompt
+    delete request.system
+    r.requests.push(request)
     if (o.complete) return { value: o.complete(prompt) as never }
     return { value: { isAnswered: true, text: o.summary ?? SUMMARY, usage: USAGE } }
   })
